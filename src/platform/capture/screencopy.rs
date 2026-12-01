@@ -315,7 +315,17 @@ fn capture_frames<F, R>(names: &[&str], f: F) -> Result<R>
 where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
-    let (mut event_queue, mut state) = init_wayland()?;
+    capture_initialized_frames(init_wayland()?, names, f)
+}
+
+fn capture_initialized_frames<F, R>(
+    (mut event_queue, mut state): (wayland_client::EventQueue<CaptureState>, CaptureState),
+    names: &[&str],
+    f: F,
+) -> Result<R>
+where
+    F: FnOnce(&[FrameInfo]) -> Result<R>,
+{
     let qh = event_queue.handle();
 
     let screencopy_mgr = state
@@ -452,21 +462,36 @@ fn composite_buffer(width: u32, height: u32) -> Result<Vec<u8>> {
 /// No logical composite is built: freeze mode shows these frames directly and
 /// only composes the region the user selects, after the overlay closes.
 pub fn capture_all_monitors_physical(monitors: &[MonitorInfo]) -> Result<Vec<CapturedFrame>> {
-    logical_bounds(monitors)?;
-    let names: Vec<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
+    let names = validated_monitor_names(monitors)?;
+    capture_frames(&names, collect_physical_frames)
+}
 
-    capture_frames(&names, |frames| {
-        frames
-            .iter()
-            .map(|frame| {
-                Ok(CapturedFrame {
-                    width: frame.width,
-                    height: frame.height,
-                    pixels: frame_rgba(frame)?,
-                })
-            })
-            .collect()
+/// Discover Wayland outputs now and request their frames when the closure is called.
+pub(crate) fn prepare_physical_capture()
+-> Result<impl FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>> {
+    let initialized = init_wayland()?;
+    Ok(move |monitors: &[MonitorInfo]| {
+        let names = validated_monitor_names(monitors)?;
+        capture_initialized_frames(initialized, &names, collect_physical_frames)
     })
+}
+
+fn validated_monitor_names(monitors: &[MonitorInfo]) -> Result<Vec<&str>> {
+    logical_bounds(monitors)?;
+    Ok(monitors.iter().map(|m| m.name.as_str()).collect())
+}
+
+fn collect_physical_frames(frames: &[FrameInfo]) -> Result<Vec<CapturedFrame>> {
+    frames
+        .iter()
+        .map(|frame| {
+            Ok(CapturedFrame {
+                width: frame.width,
+                height: frame.height,
+                pixels: frame_rgba(frame)?,
+            })
+        })
+        .collect()
 }
 
 /// Compose the full logical-space image directly from captured shared memory.

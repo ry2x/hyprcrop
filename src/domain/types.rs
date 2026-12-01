@@ -13,7 +13,7 @@
 
 use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub struct ScreenRect {
     pub x: i32,
     pub y: i32,
@@ -34,7 +34,7 @@ impl ScreenRect {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowInfo {
     pub rect: ScreenRect,
     pub title: String,
@@ -55,7 +55,7 @@ pub struct WindowInfo {
     pub address: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub rect: ScreenRect,
     pub name: String,
@@ -72,7 +72,7 @@ pub struct BorderStyle {
 }
 
 /// A Wayland layer-shell surface at overlay level (level 3).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerSurface {
     pub rect: ScreenRect,
     pub namespace: String,

@@ -36,105 +36,77 @@ use crate::domain::error::{AppError, Result};
 use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
 use crate::platform::capture::screencopy::{self, CapturedFrame};
 use crate::platform::capture::toplevel_export;
-use crate::platform::system::compositor::{
-    self, CompositorBackend, CompositorKind, WindowSnapshot,
-};
+use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
 
-/// Compositor data and the frozen monitor frames used by the overlay.
-#[derive(Debug)]
-struct FreezeScene {
+/// The metadata used by Freeze Mode for positioning and Window hit tests.
+#[derive(Debug, PartialEq, Eq)]
+struct SceneSnapshot {
     monitors: Vec<MonitorInfo>,
     windows: Vec<WindowInfo>,
-    layers: Vec<LayerSurface>,
-    border_style: BorderStyle,
-    captured: Vec<CapturedFrame>,
+    // A failed layer query stays distinguishable from a successful empty list.
+    layers: Option<Vec<LayerSurface>>,
 }
 
-/// Fetch compositor scene data and start the screenshot session as early as possible.
-///
-/// Monitor/output identifiers are the only data the Wayland capture needs, so the
-/// capture is started immediately after monitor discovery. Window, layer and
-/// border queries overlap with the capture instead of delaying it. The capture is
-/// still a single session, so the overlay and the final crop share one frame.
-///
-/// The border query starts after monitor discovery to keep the number of concurrent
-/// Hyprland IPC connections at most three; Hyprland has dropped connections when
-/// too many sockets were opened at once.
-fn prefetch_scene<M, W, L, B, C>(
-    monitors_fn: M,
-    clients_fn: W,
-    layers_fn: L,
-    border_style_fn: Option<B>,
-    capture_fn: C,
-) -> Result<FreezeScene>
-where
-    M: FnOnce() -> Result<Vec<MonitorInfo>> + Send + 'static,
-    W: FnOnce() -> Result<WindowSnapshot> + Send + 'static,
-    L: FnOnce() -> Result<Vec<LayerSurface>> + Send + 'static,
-    B: FnOnce() -> BorderStyle + Send + 'static,
-    C: FnOnce(Vec<MonitorInfo>) -> Result<Vec<CapturedFrame>> + Send + 'static,
-{
-    let monitors_t = std::thread::spawn(monitors_fn);
-    let clients_t = std::thread::spawn(clients_fn);
-    let layers_t = std::thread::spawn(layers_fn);
+fn read_scene(backend: compositor::Backend) -> Result<SceneSnapshot> {
+    std::thread::scope(|scope| {
+        let monitors = scope.spawn(move || backend.monitors());
+        let clients = scope.spawn(move || backend.window_snapshot());
+        let layers = scope.spawn(move || backend.overlay_layers());
+        let monitors = monitors
+            .join()
+            .map_err(|_| AppError::Other("monitors thread panicked".into()));
+        let clients = clients
+            .join()
+            .map_err(|_| AppError::Other("clients thread panicked".into()));
+        let layers = layers
+            .join()
+            .map_err(|_| AppError::Other("overlay layers thread panicked".into()))
+            .and_then(|result| result)
+            .map_err(|e| eprintln!("[hyprcrop] warning: failed to read overlay layers: {e}"))
+            .ok();
+        let monitors = monitors??;
+        let windows = clients??.visible_windows(&monitors);
 
-    let monitors = match monitors_t.join() {
-        Ok(Ok(monitors)) => monitors,
-        Ok(Err(err)) => {
-            // Capture cannot start without output identifiers; still join the
-            // other queries so no worker is left detached.
-            let _ = clients_t.join();
-            let _ = layers_t.join();
-            return Err(err);
-        }
-        Err(_) => {
-            let _ = clients_t.join();
-            let _ = layers_t.join();
-            return Err(AppError::Other("monitors thread panicked".into()));
-        }
-    };
-
-    let border_t = border_style_fn.map(std::thread::spawn);
-    let capture_monitors = monitors.clone();
-    let capture_t = std::thread::spawn(move || capture_fn(capture_monitors));
-
-    // Join every worker before propagating an error, otherwise a failing IPC
-    // query would leave the capture thread running detached.
-    let clients_result = clients_t
-        .join()
-        .map_err(|_| AppError::Other("clients thread panicked".into()));
-    let layers = layers_t
-        .join()
-        .unwrap_or_else(|_| {
-            eprintln!("[hyprcrop] warning: overlay layers thread panicked");
-            Ok(Vec::new())
+        Ok(SceneSnapshot {
+            monitors,
+            windows,
+            layers,
         })
-        .unwrap_or_else(|e| {
-            eprintln!("[hyprcrop] warning: failed to fetch overlay layers: {e}");
-            Vec::new()
-        });
-    let border_style = match border_t {
-        Some(handle) => handle.join().unwrap_or_else(|_| {
-            eprintln!("[hyprcrop] warning: border style thread panicked");
-            BorderStyle::default()
-        }),
-        None => BorderStyle::default(),
-    };
-    let capture_result = capture_t
-        .join()
-        .map_err(|_| AppError::Other("capture thread panicked".into()));
-
-    // Filter Hyprland clients against the same monitor snapshot used for screencopy.
-    let windows = clients_result??.visible_windows(&monitors);
-    let captured = capture_result??;
-
-    Ok(FreezeScene {
-        monitors,
-        windows,
-        layers,
-        border_style,
-        captured,
     })
+}
+
+/// Wayland screencopy and compositor IPC sample independently. Read the hit-test
+/// scene before requesting any pixels and verify it again once the frames arrive.
+/// Wayland discovery overlaps the first set of IPC requests.
+fn capture_consistent_scene<C>(
+    snapshot: impl Fn() -> Result<SceneSnapshot> + Sync,
+    prepare: impl Fn() -> Result<C>,
+) -> Result<(SceneSnapshot, Vec<CapturedFrame>)>
+where
+    C: FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>,
+{
+    const MAX_ATTEMPTS: usize = 3;
+
+    for _ in 0..MAX_ATTEMPTS {
+        let (before, capture) = std::thread::scope(|scope| {
+            let before = scope.spawn(&snapshot);
+            let capture = prepare();
+            let before = before
+                .join()
+                .map_err(|_| AppError::Other("scene thread panicked".into()))??;
+            Ok::<_, AppError>((before, capture?))
+        })?;
+
+        let captured = capture(&before.monitors);
+        let after = snapshot()?;
+        if before == after {
+            return Ok((before, captured?));
+        }
+    }
+
+    Err(AppError::Other(
+        "Compositor scene kept changing during freeze capture; try again once it is stable".into(),
+    ))
 }
 
 pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
@@ -146,21 +118,19 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
     // (see `AppState::text_ready`).
     let fonts = FontWarmup::spawn();
 
-    let scene = prefetch_scene(
-        move || backend.monitors(),
-        move || backend.window_snapshot(),
-        move || backend.overlay_layers(),
-        cfg.capture_window_border
-            .then_some(move || backend.border_style()),
-        |monitors| screencopy::capture_all_monitors_physical(&monitors),
-    )?;
-    let FreezeScene {
+    let (scene, captured) =
+        capture_consistent_scene(|| read_scene(backend), screencopy::prepare_physical_capture)?;
+    let SceneSnapshot {
         monitors,
         windows,
         layers,
-        border_style,
-        captured,
     } = scene;
+    let layers = layers.unwrap_or_default();
+    let border_style = if cfg.capture_window_border {
+        backend.border_style()
+    } else {
+        BorderStyle::default()
+    };
 
     let initial_mode =
         resolve_initial_mode(&cfg.freeze_buttons, crate::domain::state::load_last_mode());
@@ -481,7 +451,7 @@ fn resolve_initial_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::{atomic::AtomicUsize, mpsc};
     use std::time::{Duration, Instant};
 
     fn monitor(name: &str) -> MonitorInfo {
@@ -518,86 +488,163 @@ mod tests {
         assert_eq!(warmup.status(), expected);
     }
 
-    #[test]
-    fn capture_and_window_filter_share_monitor_snapshot_while_queries_overlap() {
-        let (capture_started_tx, capture_started_rx) = mpsc::channel();
-        let (windows_done_tx, windows_done_rx) = mpsc::channel();
+    fn snapshot(workspace: i64) -> SceneSnapshot {
+        let mut monitor = monitor("eDP-1");
+        monitor.active_workspace_id = workspace;
+        let window = WindowInfo {
+            rect: monitor.rect,
+            title: format!("workspace {workspace}"),
+            class: "test".into(),
+            floating: false,
+            fullscreen_layer: false,
+            overlay_layer: false,
+            special_workspace_layer: false,
+            focus_history_id: Some(0),
+            address: workspace as u64,
+        };
+        SceneSnapshot {
+            monitors: vec![monitor],
+            windows: vec![window],
+            layers: Some(Vec::new()),
+        }
+    }
 
-        let scene = prefetch_scene(
+    #[test]
+    fn wayland_discovery_overlaps_metadata_but_pixels_follow_it() {
+        let (discovery_tx, discovery_rx) = mpsc::channel();
+        let discovery_rx = Mutex::new(discovery_rx);
+        let reads = AtomicUsize::new(0);
+
+        let (scene, frames) = capture_consistent_scene(
             || {
-                let mut monitor = monitor("eDP-1");
-                monitor.active_workspace_id = 2;
-                Ok(vec![monitor])
+                if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    discovery_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("Wayland discovery must overlap the first IPC snapshot");
+                }
+                Ok(snapshot(2))
             },
-            move || {
-                capture_started_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("capture must start before the windows query completes");
-                let clients = serde_json::from_value(serde_json::json!([
-                    {
-                        "workspace": {"id": 1}, "title": "previous workspace",
-                        "hidden": false, "at": [0, 0], "size": [100, 100],
-                        "class": "test", "floating": false, "focusHistoryID": 0
-                    },
-                    {
-                        "workspace": {"id": 2}, "title": "captured workspace",
-                        "hidden": false, "at": [0, 0], "size": [100, 100],
-                        "class": "test", "floating": false, "focusHistoryID": 1
+            || {
+                discovery_tx.send(()).unwrap();
+                Ok(|monitors: &[MonitorInfo]| {
+                    assert_eq!(reads.load(Ordering::Relaxed), 1);
+                    assert_eq!(monitors[0].active_workspace_id, 2);
+                    Ok(vec![captured_frame()])
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(scene.windows[0].title, "workspace 2");
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn workspace_switch_discards_the_first_frame() {
+        let reads = AtomicUsize::new(0);
+        let captures = AtomicUsize::new(0);
+        let (scene, frames) = capture_consistent_scene(
+            || {
+                let workspace = if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    1
+                } else {
+                    2
+                };
+                Ok(snapshot(workspace))
+            },
+            || {
+                Ok(|monitors: &[MonitorInfo]| {
+                    captures.fetch_add(1, Ordering::Relaxed);
+                    let mut frame = captured_frame();
+                    frame.pixels[0] = monitors[0].active_workspace_id as u8;
+                    Ok(vec![frame])
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(captures.load(Ordering::Relaxed), 2);
+        assert_eq!(scene.monitors[0].active_workspace_id, 2);
+        assert_eq!(scene.windows[0].title, "workspace 2");
+        assert_eq!(frames[0].pixels[0], 2);
+    }
+
+    #[test]
+    fn new_window_or_layer_after_capture_discards_the_first_frame() {
+        for changing_layer in [false, true] {
+            let reads = AtomicUsize::new(0);
+            let captures = AtomicUsize::new(0);
+            let (scene, frames) = capture_consistent_scene(
+                || {
+                    let mut scene = snapshot(1);
+                    if reads.fetch_add(1, Ordering::Relaxed) > 0 {
+                        if changing_layer {
+                            scene.layers.as_mut().unwrap().push(LayerSurface {
+                                namespace: "notification".into(),
+                                rect: scene.monitors[0].rect,
+                            });
+                        } else {
+                            let mut new_window = scene.windows[0].clone();
+                            new_window.title = "new window".into();
+                            new_window.address = 2;
+                            scene.windows.push(new_window);
+                        }
                     }
-                ]))
-                .unwrap();
-                windows_done_tx.send(()).unwrap();
-                Ok(WindowSnapshot::Hyprland(clients))
-            },
-            || Ok(Vec::new()),
-            None::<fn() -> BorderStyle>,
-            move |monitors| {
-                assert_eq!(monitors.len(), 1);
-                assert_eq!(monitors[0].active_workspace_id, 2);
-                capture_started_tx.send(()).unwrap();
-                windows_done_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("windows query must overlap the capture");
-                Ok(vec![captured_frame()])
-            },
-        )
-        .expect("prefetch should succeed");
+                    Ok(scene)
+                },
+                || {
+                    Ok(|_: &[MonitorInfo]| {
+                        let count = captures.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mut frame = captured_frame();
+                        frame.pixels[0] = count as u8;
+                        Ok(vec![frame])
+                    })
+                },
+            )
+            .unwrap();
 
-        assert_eq!(scene.monitors.len(), 1);
-        assert_eq!(scene.captured.len(), 1);
-        assert_eq!(scene.windows.len(), 1);
-        assert_eq!(scene.windows[0].title, "captured workspace");
+            assert_eq!(captures.load(Ordering::Relaxed), 2);
+            assert_eq!(frames[0].pixels[0], 2);
+            assert_eq!(scene.windows.len(), if changing_layer { 1 } else { 2 });
+            assert_eq!(scene.layers.unwrap().len(), usize::from(changing_layer));
+        }
     }
 
     #[test]
-    fn layer_query_errors_do_not_abort_capture() {
-        let scene = prefetch_scene(
-            || Ok(vec![monitor("eDP-1")]),
-            || Ok(WindowSnapshot::Mango(Vec::new())),
-            || Err(AppError::Other("layers unavailable".into())),
-            None::<fn() -> BorderStyle>,
-            |_| Ok(vec![captured_frame()]),
-        )
-        .expect("layer errors are non-fatal");
-
-        assert!(scene.layers.is_empty());
-        assert_eq!(scene.captured.len(), 1);
-    }
-
-    #[test]
-    fn monitor_failure_prevents_capture_and_propagates() {
-        let err = prefetch_scene(
-            || Err(AppError::Other("no monitors".into())),
-            || Ok(WindowSnapshot::Mango(Vec::new())),
-            || Ok(Vec::new()),
-            None::<fn() -> BorderStyle>,
-            |_| -> Result<Vec<CapturedFrame>> {
-                panic!("capture must not start without monitor identifiers");
+    fn persistent_changes_fail_without_showing_mismatched_frames() {
+        let reads = AtomicUsize::new(0);
+        let captures = AtomicUsize::new(0);
+        let err = capture_consistent_scene(
+            || Ok(snapshot(reads.fetch_add(1, Ordering::Relaxed) as i64)),
+            || {
+                Ok(|_: &[MonitorInfo]| {
+                    captures.fetch_add(1, Ordering::Relaxed);
+                    Ok(vec![captured_frame()])
+                })
             },
         )
         .unwrap_err();
 
-        assert!(matches!(err, AppError::Other(_)));
+        assert_eq!(captures.load(Ordering::Relaxed), 3);
+        assert!(err.to_string().contains("kept changing"));
+    }
+
+    #[test]
+    fn initial_metadata_failure_prevents_frame_requests() {
+        let err = capture_consistent_scene(
+            || Err(AppError::Other("no monitors".into())),
+            || {
+                Ok(|_: &[MonitorInfo]| -> Result<Vec<CapturedFrame>> {
+                    panic!("pixels must not be requested without monitor data");
+                })
+            },
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("no monitors"));
     }
 
     #[test]
