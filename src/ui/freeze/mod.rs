@@ -37,9 +37,10 @@ use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, W
 use crate::platform::capture::screencopy::{self, CapturedFrame};
 use crate::platform::capture::toplevel_export;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
+use crate::platform::system::hyprland::WorkspaceEvents;
 
 /// The metadata used by Freeze Mode for positioning and Window hit tests.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct SceneSnapshot {
     monitors: Vec<MonitorInfo>,
     windows: Vec<WindowInfo>,
@@ -47,7 +48,33 @@ struct SceneSnapshot {
     layers: Option<Vec<LayerSurface>>,
 }
 
-fn read_scene(backend: compositor::Backend) -> Result<SceneSnapshot> {
+impl SceneSnapshot {
+    fn same_capture_targets(&self, other: &Self) -> bool {
+        self.monitors == other.monitors
+            && self.layers == other.layers
+            && self.windows.len() == other.windows.len()
+            && self.windows.iter().zip(&other.windows).all(|(a, b)| {
+                a.rect == b.rect
+                    && a.address == b.address
+                    && a.class == b.class
+                    && a.floating == b.floating
+                    && a.fullscreen_layer == b.fullscreen_layer
+                    && a.overlay_layer == b.overlay_layer
+                    && a.special_workspace_layer == b.special_workspace_layer
+                    && a.focus_history_id == b.focus_history_id
+            })
+    }
+}
+
+fn read_scene(backend: compositor::Backend, window_enabled: bool) -> Result<SceneSnapshot> {
+    if !window_enabled {
+        return Ok(SceneSnapshot {
+            monitors: backend.monitors()?,
+            windows: Vec::new(),
+            layers: None,
+        });
+    }
+
     std::thread::scope(|scope| {
         let monitors = scope.spawn(move || backend.monitors());
         let clients = scope.spawn(move || backend.window_snapshot());
@@ -81,6 +108,7 @@ fn read_scene(backend: compositor::Backend) -> Result<SceneSnapshot> {
 fn capture_consistent_scene<C>(
     snapshot: impl Fn() -> Result<SceneSnapshot> + Sync,
     prepare: impl Fn() -> Result<C>,
+    mut workspace_changed: impl FnMut() -> Result<bool>,
 ) -> Result<(SceneSnapshot, Vec<CapturedFrame>)>
 where
     C: FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>,
@@ -99,7 +127,9 @@ where
 
         let captured = capture(&before.monitors);
         let after = snapshot()?;
-        if before == after {
+        // Drain through the marker even when the snapshots differ, so the next
+        // attempt observes just the events since this one ended.
+        if !workspace_changed()? && before.same_capture_targets(&after) {
             return Ok((before, captured?));
         }
     }
@@ -118,8 +148,19 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
     // (see `AppState::text_ready`).
     let fonts = FontWarmup::spawn();
 
-    let (scene, captured) =
-        capture_consistent_scene(|| read_scene(backend), screencopy::prepare_physical_capture)?;
+    let mut workspace_events = (cfg.freeze_buttons.window
+        && backend.kind() == CompositorKind::Hyprland)
+        .then(WorkspaceEvents::connect)
+        .transpose()?;
+    let (scene, captured) = capture_consistent_scene(
+        || read_scene(backend, cfg.freeze_buttons.window),
+        screencopy::prepare_physical_capture,
+        || {
+            workspace_events
+                .as_mut()
+                .map_or(Ok(false), WorkspaceEvents::changed)
+        },
+    )?;
     let SceneSnapshot {
         monitors,
         windows,
@@ -534,6 +575,7 @@ mod tests {
                     Ok(vec![captured_frame()])
                 })
             },
+            || Ok(false),
         )
         .unwrap();
 
@@ -563,6 +605,7 @@ mod tests {
                     Ok(vec![frame])
                 })
             },
+            || Ok(false),
         )
         .unwrap();
 
@@ -603,6 +646,7 @@ mod tests {
                         Ok(vec![frame])
                     })
                 },
+                || Ok(false),
             )
             .unwrap();
 
@@ -611,6 +655,39 @@ mod tests {
             assert_eq!(scene.windows.len(), if changing_layer { 1 } else { 2 });
             assert_eq!(scene.layers.unwrap().len(), usize::from(changing_layer));
         }
+    }
+
+    #[test]
+    fn identical_snapshots_reject_a_workspace_round_trip() {
+        let mut attempts = 0;
+        let (_, frames) = capture_consistent_scene(
+            || Ok(snapshot(1)),
+            || Ok(|_: &[MonitorInfo]| Ok(vec![captured_frame()])),
+            || {
+                attempts += 1;
+                Ok(attempts == 1)
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn changing_window_titles_keep_the_original_frame() {
+        let reads = AtomicUsize::new(0);
+        let (scene, _) = capture_consistent_scene(
+            || {
+                let mut scene = snapshot(1);
+                scene.windows[0].title = reads.fetch_add(1, Ordering::Relaxed).to_string();
+                Ok(scene)
+            },
+            || Ok(|_: &[MonitorInfo]| Ok(vec![captured_frame()])),
+            || Ok(false),
+        )
+        .unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert_eq!(scene.windows[0].title, "0");
     }
 
     #[test]
@@ -625,6 +702,7 @@ mod tests {
                     Ok(vec![captured_frame()])
                 })
             },
+            || Ok(false),
         )
         .unwrap_err();
 
@@ -641,6 +719,7 @@ mod tests {
                     panic!("pixels must not be requested without monitor data");
                 })
             },
+            || Ok(false),
         )
         .unwrap_err();
 

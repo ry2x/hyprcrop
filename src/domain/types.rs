@@ -34,7 +34,7 @@ impl ScreenRect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct WindowInfo {
     pub rect: ScreenRect,
     pub title: String,
