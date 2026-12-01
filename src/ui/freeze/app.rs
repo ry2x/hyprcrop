@@ -834,9 +834,8 @@ fn hit_index(
     let gx = p.x + offset.x;
     let gy = p.y + offset.y;
 
-    // Single pass: floating windows sort before tiled (!floating = false < true),
-    // then by compositor-provided focus order. Mango may not provide a complete
-    // stack order, so windows without one retain the backend's enumeration order.
+    // Rank by layer, then by focus order within each layer. Fall back to the
+    // backend's enumeration order when focus order is unavailable.
     windows
         .iter()
         .enumerate()
@@ -847,7 +846,16 @@ fn hit_index(
                 && gy >= r.y as f32
                 && gy < (r.y + r.h) as f32
         })
-        .min_by_key(|(index, w)| (!w.floating, w.focus_history_id.unwrap_or(i64::MAX), *index))
+        .min_by_key(|(index, w)| {
+            let layer_rank = if w.fullscreen_layer {
+                0
+            } else if w.floating {
+                1
+            } else {
+                2
+            };
+            (layer_rank, w.focus_history_id.unwrap_or(i64::MAX), *index)
+        })
         .map(|(i, _)| i)
 }
 
@@ -883,4 +891,46 @@ pub fn app_view(state: &AppState, window: iced::window::Id) -> iced::Element<'_,
 
 pub fn app_subscription(state: &AppState) -> Subscription<Message> {
     state.subscription()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_window_wins_hit_test_over_floating_window() {
+        let windows = [
+            WindowInfo {
+                rect: ScreenRect {
+                    x: 100,
+                    y: 100,
+                    w: 200,
+                    h: 150,
+                },
+                title: String::new(),
+                class: String::new(),
+                floating: true,
+                fullscreen_layer: false,
+                focus_history_id: None,
+                address: 1,
+            },
+            WindowInfo {
+                rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 600,
+                },
+                title: String::new(),
+                class: String::new(),
+                floating: false,
+                fullscreen_layer: true,
+                focus_history_id: Some(0),
+                address: 2,
+            },
+        ];
+
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
+    }
 }

@@ -42,6 +42,8 @@ pub struct WindowInfo {
     /// Used to match `zwlr_foreign_toplevel_handle_v1` when capturing via v2 protocol.
     pub class: String,
     pub floating: bool,
+    /// Whether to rank this window in a fullscreen layer above floating windows.
+    pub fullscreen_layer: bool,
     /// Lower = more recently focused (0 = topmost floating window). `None`
     /// means the compositor did not provide a focus/stack order.
     pub focus_history_id: Option<i64>,

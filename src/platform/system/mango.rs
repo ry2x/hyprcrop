@@ -47,6 +47,8 @@ struct MangoClient {
     #[serde(default)]
     is_floating: bool,
     #[serde(default)]
+    is_fullscreen: bool,
+    #[serde(default)]
     is_visible: bool,
     #[serde(default)]
     is_focused: bool,
@@ -176,6 +178,8 @@ fn parse_client(client: MangoClient, require_visible: bool) -> Option<WindowInfo
         title: client.title,
         class: client.appid,
         floating: client.is_floating,
+        // Mango's default stack puts fullscreen clients above floating clients.
+        fullscreen_layer: client.is_fullscreen,
         // Mango exposes the focused client but does not expose its fstack order
         // through IPC. Do not pretend that all-clients order is focus history.
         focus_history_id: client.is_focused.then_some(0),
@@ -241,11 +245,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_visible_clients_and_focus_order() {
+    fn parses_visible_clients_with_fullscreen_and_focus_order() {
         let value = serde_json::json!({
             "clients": [
                 {"id": 7, "title": "focused", "appid": "kitty", "x": 0, "y": 0,
-                 "width": 800, "height": 600, "is_visible": true, "is_focused": true},
+                 "width": 800, "height": 600, "is_visible": true, "is_focused": true,
+                 "is_fullscreen": true},
                 {"id": 8, "title": "unfocused", "appid": "firefox", "x": 0, "y": 0,
                  "width": 800, "height": 600, "is_visible": true, "is_focused": false},
                 {"id": 9, "title": "hidden", "appid": "foot", "x": 0, "y": 0,
@@ -261,8 +266,10 @@ mod tests {
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].class, "kitty");
         assert_eq!(windows[0].address, 7);
+        assert!(windows[0].fullscreen_layer);
         assert_eq!(windows[0].focus_history_id, Some(0));
         assert_eq!(windows[1].class, "firefox");
+        assert!(!windows[1].fullscreen_layer);
         assert_eq!(windows[1].focus_history_id, None);
     }
 }

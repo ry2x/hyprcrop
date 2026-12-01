@@ -63,6 +63,7 @@ impl CompositorBackend for Backend {
                     title: String::new(),
                     class: String::new(),
                     floating: false,
+                    fullscreen_layer: false,
                     focus_history_id: Some(0),
                     address: 0,
                 })
