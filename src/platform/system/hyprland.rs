@@ -72,11 +72,20 @@ pub fn is_available() -> bool {
     UnixStream::connect(&path).is_ok()
 }
 
-/// Tracks workspace and output changes between two ordered socket2 markers.
+/// Tracks workspace and output changes on the Hyprland event socket.
 pub(crate) struct WorkspaceEvents {
     stream: BufReader<UnixStream>,
+    partial_line: Vec<u8>,
     marker_id: u32,
-    legacy_dispatch: bool,
+    sync: WorkspaceEventSync,
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceEventSync {
+    Lua,
+    Legacy,
+    // Older Hyprland versions publish events but lack the custom dispatcher.
+    Passive,
 }
 
 impl WorkspaceEvents {
@@ -89,8 +98,9 @@ impl WorkspaceEvents {
             .map_err(|e| AppError::HyprlandIpc("set workspace event timeout".into(), e))?;
         let mut events = Self {
             stream: BufReader::new(stream),
+            partial_line: Vec::new(),
             marker_id: 0,
-            legacy_dispatch: false,
+            sync: WorkspaceEventSync::Lua,
         };
 
         // A Unix socket connection may still be queued for accept. Receiving a
@@ -112,41 +122,71 @@ impl WorkspaceEvents {
     }
 
     pub(crate) fn changed(&mut self) -> Result<bool> {
+        let marker = self.send_marker()?;
+        // A marker fences earlier events, including any whose delivery was
+        // pending when the final IPC snapshot returned. Older versions can only
+        // supply events already readable here, backed by the same two snapshots.
+        read_workspace_events(&mut self.stream, &mut self.partial_line, marker.as_deref())
+            .map_err(|e| AppError::HyprlandIpc("read workspace events".into(), e))
+    }
+
+    fn send_marker(&mut self) -> Result<Option<Vec<u8>>> {
+        if matches!(self.sync, WorkspaceEventSync::Passive) {
+            return Ok(None);
+        }
         self.marker_id += 1;
         let marker = format!("hyprcrop-freeze-{}-{}", std::process::id(), self.marker_id);
-        if !self.legacy_dispatch {
+        if matches!(self.sync, WorkspaceEventSync::Lua) {
             let response = hyprland_ipc_raw(&format!("dispatch hl.dsp.event(\"{marker}\")"))?;
-            self.legacy_dispatch = response != b"ok" && response != b"ok\n";
-        }
-        if self.legacy_dispatch {
-            let response = hyprland_ipc_raw(&format!("dispatch event {marker}"))?;
-            if response != b"ok" && response != b"ok\n" {
-                return Err(AppError::HyprlandProtocol(
-                    "Hyprland rejected the Freeze Mode workspace event marker".into(),
-                ));
+            if !matches!(response.as_slice(), b"ok" | b"ok\n") {
+                self.sync = WorkspaceEventSync::Legacy;
             }
         }
-
-        // The marker follows earlier events in the stream, including events
-        // whose delivery was still pending when the final IPC snapshot returned.
-        read_workspace_events(&mut self.stream, format!("custom>>{marker}").as_bytes())
-            .map_err(|e| AppError::HyprlandIpc("read workspace events".into(), e))
+        if matches!(self.sync, WorkspaceEventSync::Legacy) {
+            let response = hyprland_ipc_raw(&format!("dispatch event {marker}"))?;
+            match response.as_slice() {
+                b"ok" | b"ok\n" => {}
+                b"Invalid dispatcher" | b"Invalid dispatcher\n" => {
+                    self.stream.get_ref().set_nonblocking(true).map_err(|e| {
+                        AppError::HyprlandIpc("set up passive workspace events".into(), e)
+                    })?;
+                    self.sync = WorkspaceEventSync::Passive;
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(AppError::HyprlandProtocol(
+                        "Hyprland rejected the Freeze Mode workspace event marker".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Some(format!("custom>>{marker}").into_bytes()))
     }
 }
 
 const EVENT_MARKER_TIMEOUT: Duration = Duration::from_millis(500);
 
-fn read_workspace_events(stream: &mut impl BufRead, marker: &[u8]) -> io::Result<bool> {
+fn read_workspace_events(
+    stream: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    marker: Option<&[u8]>,
+) -> io::Result<bool> {
     let deadline = Instant::now() + EVENT_MARKER_TIMEOUT;
     let mut changed = false;
-    let mut line = Vec::new();
     while Instant::now() < deadline {
-        line.clear();
-        if stream.read_until(b'\n', &mut line)? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+        match stream.read_until(b'\n', line) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(e) if marker.is_none() && e.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(changed);
+            }
+            Err(e) => return Err(e),
         }
-        let event = line.strip_suffix(b"\n").unwrap_or(&line);
-        if event == marker {
+        let Some(event) = line.strip_suffix(b"\n") else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        if marker == Some(event) {
+            line.clear();
             return Ok(changed);
         }
         changed |= [
@@ -163,6 +203,7 @@ fn read_workspace_events(stream: &mut impl BufRead, marker: &[u8]) -> io::Result
         ]
         .iter()
         .any(|prefix| event.starts_with(prefix));
+        line.clear();
     }
     Err(io::ErrorKind::TimedOut.into())
 }
@@ -385,15 +426,29 @@ mod tests {
     fn workspace_event_markers_cover_round_trips_and_retain_later_events() {
         let data = b"windowtitle>>a,title\nworkspacev2>>2,2\nworkspacev2>>1,1\ncustom>>first\nscreencast>>0,monitor\ncustom>>second\nmonitoraddedv2>>3,DP-2,display\ncustom>>third\n";
         let stream = &mut &data[..];
-        assert!(read_workspace_events(stream, b"custom>>first").unwrap());
-        assert!(!read_workspace_events(stream, b"custom>>second").unwrap());
-        assert!(read_workspace_events(stream, b"custom>>third").unwrap());
+        let mut line = Vec::new();
+        assert!(read_workspace_events(stream, &mut line, Some(b"custom>>first")).unwrap());
+        assert!(!read_workspace_events(stream, &mut line, Some(b"custom>>second")).unwrap());
+        assert!(read_workspace_events(stream, &mut line, Some(b"custom>>third")).unwrap());
         assert_eq!(
-            read_workspace_events(stream, b"custom>>missing")
+            read_workspace_events(stream, &mut line, Some(b"custom>>missing"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    #[test]
+    fn passive_workspace_reader_keeps_partial_events() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut stream = BufReader::new(reader);
+        let mut line = Vec::new();
+        writer.write_all(b"workspa").unwrap();
+        assert!(!read_workspace_events(&mut stream, &mut line, None).unwrap());
+        writer.write_all(b"cev2>>2,2\nworkspacev2>>1,1\n").unwrap();
+        assert!(read_workspace_events(&mut stream, &mut line, None).unwrap());
+        assert!(!read_workspace_events(&mut stream, &mut line, None).unwrap());
     }
 
     #[test]
