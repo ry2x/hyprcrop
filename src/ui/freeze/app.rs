@@ -847,12 +847,14 @@ fn hit_index(
                 && gy < (r.y + r.h) as f32
         })
         .min_by_key(|(index, w)| {
-            let layer_rank = if w.fullscreen_layer {
+            let layer_rank = if w.overlay_layer {
                 0
-            } else if w.floating {
+            } else if w.fullscreen_layer {
                 1
-            } else {
+            } else if w.floating {
                 2
+            } else {
+                3
             };
             (layer_rank, w.focus_history_id.unwrap_or(i64::MAX), *index)
         })
@@ -897,9 +899,8 @@ pub fn app_subscription(state: &AppState) -> Subscription<Message> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fullscreen_window_wins_hit_test_over_floating_window() {
-        let windows = [
+    fn overlapping_windows() -> [WindowInfo; 2] {
+        [
             WindowInfo {
                 rect: ScreenRect {
                     x: 100,
@@ -911,6 +912,7 @@ mod tests {
                 class: String::new(),
                 floating: true,
                 fullscreen_layer: false,
+                overlay_layer: false,
                 focus_history_id: None,
                 address: 1,
             },
@@ -925,12 +927,25 @@ mod tests {
                 class: String::new(),
                 floating: false,
                 fullscreen_layer: true,
+                overlay_layer: false,
                 focus_history_id: Some(0),
                 address: 2,
             },
-        ];
+        ]
+    }
 
+    #[test]
+    fn fullscreen_window_wins_hit_test_over_floating_window() {
+        let windows = overlapping_windows();
         let overlap = Some(Point::new(150.0, 150.0));
         assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
+    }
+
+    #[test]
+    fn overlay_window_wins_hit_test_over_fullscreen_window() {
+        let mut windows = overlapping_windows();
+        windows[0].overlay_layer = true;
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(0));
     }
 }

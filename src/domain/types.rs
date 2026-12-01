@@ -44,6 +44,8 @@ pub struct WindowInfo {
     pub floating: bool,
     /// Whether to rank this window in a fullscreen layer above floating windows.
     pub fullscreen_layer: bool,
+    /// Whether to rank this window in an overlay layer above fullscreen windows.
+    pub overlay_layer: bool,
     /// Lower = more recently focused (0 = topmost floating window). `None`
     /// means the compositor did not provide a focus/stack order.
     pub focus_history_id: Option<i64>,
