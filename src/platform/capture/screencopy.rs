@@ -472,6 +472,17 @@ pub(crate) fn prepare_physical_capture()
     let initialized = init_wayland()?;
     Ok(move |monitors: &[MonitorInfo]| {
         let names = validated_monitor_names(monitors)?;
+        let (_, state) = &initialized;
+        if names.iter().any(|name| {
+            !state
+                .outputs
+                .iter()
+                .any(|o| o.name.as_deref() == Some(*name))
+        }) {
+            // IPC may have discovered a newly connected output after the
+            // concurrent Wayland discovery finished.
+            return capture_frames(&names, collect_physical_frames);
+        }
         capture_initialized_frames(initialized, &names, collect_physical_frames)
     })
 }
