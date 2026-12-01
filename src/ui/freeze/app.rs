@@ -25,6 +25,79 @@ use crate::domain::config::{
 pub use crate::domain::state::CaptureMode;
 use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
 
+/// Draw the toolbar controls while the configured text glyphs are unavailable.
+struct ToolbarIcon {
+    mode: Option<CaptureMode>,
+    color: iced::Color,
+}
+
+impl canvas::Program<Message> for ToolbarIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &Self::State,
+        renderer: &iced::Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry<iced::Renderer>> {
+        // Cached geometry avoids the renderer's empty text group and font lookup.
+        let geometry = canvas::Cache::new().draw(renderer, bounds.size(), |frame| {
+            let size = bounds.width.min(bounds.height);
+            let point = |x: f32, y: f32| Point::new(x * size, y * size);
+            let rect = |x, y, w: f32, h: f32| {
+                canvas::Path::rectangle(point(x, y), iced::Size::new(w * size, h * size))
+            };
+            let icon = match self.mode {
+                Some(CaptureMode::Crop) => canvas::Path::new(|path| {
+                    path.move_to(point(0.28, 0.12));
+                    path.line_to(point(0.28, 0.72));
+                    path.line_to(point(0.88, 0.72));
+                    path.move_to(point(0.12, 0.28));
+                    path.line_to(point(0.72, 0.28));
+                    path.line_to(point(0.72, 0.88));
+                }),
+                Some(CaptureMode::Window) => {
+                    let line = canvas::Path::line(point(0.16, 0.37), point(0.84, 0.37));
+                    frame.stroke(&line, self.stroke(size));
+                    rect(0.16, 0.18, 0.68, 0.64)
+                }
+                Some(CaptureMode::Monitor) => {
+                    let stand = canvas::Path::new(|path| {
+                        path.move_to(point(0.5, 0.65));
+                        path.line_to(point(0.5, 0.83));
+                        path.move_to(point(0.31, 0.83));
+                        path.line_to(point(0.69, 0.83));
+                    });
+                    frame.stroke(&stand, self.stroke(size));
+                    rect(0.12, 0.18, 0.76, 0.47)
+                }
+                Some(CaptureMode::All) => {
+                    frame.stroke(&rect(0.32, 0.35, 0.56, 0.47), self.stroke(size));
+                    rect(0.12, 0.18, 0.56, 0.47)
+                }
+                None => canvas::Path::new(|path| {
+                    path.move_to(point(0.23, 0.23));
+                    path.line_to(point(0.77, 0.77));
+                    path.move_to(point(0.23, 0.77));
+                    path.line_to(point(0.77, 0.23));
+                }),
+            };
+            frame.stroke(&icon, self.stroke(size));
+        });
+        vec![geometry]
+    }
+}
+
+impl ToolbarIcon {
+    fn stroke(&self, size: f32) -> canvas::Stroke<'static> {
+        canvas::Stroke::default()
+            .with_color(self.color)
+            .with_width(size * 0.08)
+    }
+}
+
 // ── FreezeSelection ───────────────────────────────────────────────────────────
 
 /// The final capture decision returned from the freeze UI.
@@ -472,7 +545,7 @@ impl AppState {
             Message::Tick => match self.fonts.status() {
                 FontStatus::Pending => {
                     // Keep requesting frames while the font database is loading so
-                    // the toolbar/labels appear as soon as they can be shaped,
+                    // the configured glyphs appear as soon as they can be shaped,
                     // without waiting for the next user interaction.
                     self.repaint_ticks = self.repaint_ticks.max(1);
                 }
@@ -549,15 +622,27 @@ impl AppState {
         }
     }
 
-    /// Builds the toolbar widget, or returns `None` if all buttons are disabled
-    /// or the font database is still loading (text layout would block on it).
+    /// Build the configured controls with text glyphs or font-independent icons.
     fn toolbar(&self) -> Option<Element<'_, Message>> {
-        if !self.freeze_buttons.any_visible() || !self.text_ready() {
+        if !self.freeze_buttons.any_visible() {
             return None;
         }
 
         let glyph_size = self.glyphs.size;
-        let btn = |label: &str, mode: CaptureMode, active: bool| {
+        let label = |glyph: &str, mode, color| -> Element<'static, Message> {
+            if self.text_ready() {
+                Text::new(glyph.to_owned()).size(glyph_size).into()
+            } else {
+                Canvas::new(ToolbarIcon {
+                    mode,
+                    color: to_iced(color),
+                })
+                .width(glyph_size)
+                .height(glyph_size)
+                .into()
+            }
+        };
+        let btn = |glyph: &str, mode: CaptureMode, active: bool| {
             let btn_colors = self.colors.button;
             let (base_bg, base_text) = if active {
                 (btn_colors.active_background, btn_colors.active_text)
@@ -566,7 +651,7 @@ impl AppState {
             };
             let hover_bg = btn_colors.hover_background;
             let hover_text = btn_colors.hover_text;
-            button(Text::new(label.to_owned()).size(glyph_size))
+            button(label(glyph, Some(mode), base_text))
                 .on_press(Message::ModeSelected(mode))
                 .style(move |_theme, status| {
                     let (bg, text) = match status {
@@ -592,7 +677,7 @@ impl AppState {
             let idle_text = cancel_colors.idle_text;
             let hover_bg = cancel_colors.hover_background;
             let hover_text = cancel_colors.hover_text;
-            button(Text::new(self.glyphs.cancel.as_str()).size(glyph_size))
+            button(label(&self.glyphs.cancel, None, idle_text))
                 .on_press(Message::Cancel)
                 .style(move |_theme, status| {
                     let (bg, text) = match status {
@@ -1100,10 +1185,22 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_is_withheld_until_fonts_are_ready() {
-        let state = test_state(FontWarmup::with_status(FontStatus::Pending));
-        assert!(!state.text_ready());
-        assert!(state.toolbar().is_none());
+    fn all_control_remains_available_without_fonts() {
+        for status in [FontStatus::Pending, FontStatus::Failed] {
+            let mut state = test_state(FontWarmup::with_status(status));
+            state.freeze_buttons = FreezeButtons {
+                crop: false,
+                window: false,
+                monitor: false,
+                all: true,
+                cancel: false,
+            };
+            state.mode = CaptureMode::All;
+            assert!(!state.text_ready());
+            assert!(state.toolbar().is_some());
+            let _ = state.update(Message::ModeSelected(CaptureMode::All));
+            assert!(matches!(*state.result.lock().unwrap(), Some(None)));
+        }
     }
 
     #[test]
@@ -1117,7 +1214,7 @@ mod tests {
     fn failed_font_warmup_keeps_text_disabled() {
         let state = test_state(FontWarmup::with_status(FontStatus::Failed));
         assert!(!state.text_ready());
-        assert!(state.toolbar().is_none());
+        assert!(state.toolbar().is_some());
     }
 
     #[test]
