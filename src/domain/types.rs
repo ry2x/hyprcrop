@@ -6,9 +6,9 @@
 //! | Type | Purpose |
 //! |---|---|
 //! | `ScreenRect` | Rectangular region in logical pixel coordinates |
-//! | `WindowInfo` | Hyprland window metadata |
-//! | `MonitorInfo` | Hyprland monitor metadata |
-//! | `BorderStyle` | Hyprland `border_size` and `rounding` values |
+//! | `WindowInfo` | Compositor window metadata |
+//! | `MonitorInfo` | Compositor monitor metadata |
+//! | `BorderStyle` | Compositor border and rounding values |
 //! | `LayerSurface` | Wayland layer-shell surface descriptor |
 
 use serde::Deserialize;
@@ -42,10 +42,16 @@ pub struct WindowInfo {
     /// Used to match `zwlr_foreign_toplevel_handle_v1` when capturing via v2 protocol.
     pub class: String,
     pub floating: bool,
-    /// Lower = more recently focused (0 = topmost floating window).
-    pub focus_history_id: i64,
-    /// Hyprland window address (from `hyprctl clients`).
-    /// `0` if the address field was missing or unparseable.
+    /// Whether to rank this window in a fullscreen layer above floating windows.
+    pub fullscreen_layer: bool,
+    /// Whether to rank this window in an overlay layer above fullscreen windows.
+    pub overlay_layer: bool,
+    /// Whether to rank this window above normal workspace layers.
+    pub special_workspace_layer: bool,
+    /// Lower = more recently focused (0 = topmost floating window). `None`
+    /// means the compositor did not provide a focus/stack order.
+    pub focus_history_id: Option<i64>,
+    /// Stable compositor-specific window identifier. `0` when unavailable.
     pub address: u64,
 }
 
@@ -59,9 +65,9 @@ pub struct MonitorInfo {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BorderStyle {
-    /// Hyprland `general:border_size` in logical pixels.
+    /// Compositor border size in logical pixels.
     pub border_size: u32,
-    /// Hyprland `decoration:rounding` in logical pixels.
+    /// Compositor corner rounding in logical pixels.
     pub rounding: u32,
 }
 
