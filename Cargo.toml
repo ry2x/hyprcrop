@@ -63,7 +63,8 @@ wayland-protocols-hyprland = { version = "1.2", features = [
 [profile.release]
 opt-level = 3
 lto = true
-panic = "abort"
+# The Freeze Mode font warm-up recovers from initialization panics.
+panic = "unwind"
 strip = "symbols"
 debug = false
 
