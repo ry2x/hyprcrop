@@ -29,6 +29,35 @@ pub enum Backend {
     Mango,
 }
 
+/// Window data fetched independently of the monitor query.
+pub(crate) enum WindowSnapshot {
+    Hyprland(Vec<hyprland::HyprClient>),
+    Mango(Vec<WindowInfo>),
+}
+
+impl WindowSnapshot {
+    pub(crate) fn visible_windows(self, monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
+        match self {
+            Self::Hyprland(clients) => {
+                let active_workspace_ids: Vec<_> =
+                    monitors.iter().map(|m| m.active_workspace_id).collect();
+                hyprland::parse_windows(clients, &active_workspace_ids)
+            }
+            // Mango reports visibility directly, including multiple active tags.
+            Self::Mango(windows) => windows,
+        }
+    }
+}
+
+impl Backend {
+    pub(crate) fn window_snapshot(self) -> Result<WindowSnapshot> {
+        match self {
+            Self::Hyprland => hyprland::get_clients().map(WindowSnapshot::Hyprland),
+            Self::Mango => mango::get_clients().map(WindowSnapshot::Mango),
+        }
+    }
+}
+
 impl CompositorBackend for Backend {
     fn kind(self) -> CompositorKind {
         match self {
@@ -77,13 +106,8 @@ impl CompositorBackend for Backend {
     fn windows(self) -> Result<Vec<WindowInfo>> {
         match self {
             Self::Hyprland => {
-                let monitors = hyprland::parse_monitors(hyprland::get_monitors()?);
-                let active_workspace_ids: Vec<i64> =
-                    monitors.iter().map(|m| m.active_workspace_id).collect();
-                Ok(hyprland::parse_windows(
-                    hyprland::get_clients()?,
-                    &active_workspace_ids,
-                ))
+                let monitors = self.monitors()?;
+                Ok(self.window_snapshot()?.visible_windows(&monitors))
             }
             Self::Mango => mango::get_clients(),
         }
