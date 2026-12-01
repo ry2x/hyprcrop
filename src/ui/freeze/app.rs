@@ -834,8 +834,8 @@ fn hit_index(
     let gx = p.x + offset.x;
     let gy = p.y + offset.y;
 
-    // Rank by layer, then by focus order within each layer. Fall back to the
-    // backend's enumeration order when focus order is unavailable.
+    // Rank the special workspace first, then by window layer and focus order.
+    // Use the backend's enumeration order to break ties.
     windows
         .iter()
         .enumerate()
@@ -856,7 +856,12 @@ fn hit_index(
             } else {
                 3
             };
-            (layer_rank, w.focus_history_id.unwrap_or(i64::MAX), *index)
+            (
+                !w.special_workspace_layer,
+                layer_rank,
+                w.focus_history_id.unwrap_or(i64::MAX),
+                *index,
+            )
         })
         .map(|(i, _)| i)
 }
@@ -913,6 +918,7 @@ mod tests {
                 floating: true,
                 fullscreen_layer: false,
                 overlay_layer: false,
+                special_workspace_layer: false,
                 focus_history_id: None,
                 address: 1,
             },
@@ -928,6 +934,7 @@ mod tests {
                 floating: false,
                 fullscreen_layer: true,
                 overlay_layer: false,
+                special_workspace_layer: false,
                 focus_history_id: Some(0),
                 address: 2,
             },
@@ -947,5 +954,15 @@ mod tests {
         windows[0].overlay_layer = true;
         let overlap = Some(Point::new(150.0, 150.0));
         assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(0));
+    }
+
+    #[test]
+    fn special_workspace_fullscreen_wins_hit_test_over_normal_overlay() {
+        let mut windows = overlapping_windows();
+        // The global overlay stays visible to IPC when the special workspace is active.
+        windows[0].overlay_layer = true;
+        windows[1].special_workspace_layer = true;
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
     }
 }

@@ -273,6 +273,7 @@ pub(crate) fn parse_windows(
                 floating: c.floating,
                 fullscreen_layer: false,
                 overlay_layer: false,
+                special_workspace_layer: false,
                 focus_history_id: Some(c.focus_history_id),
                 address,
             })

@@ -45,6 +45,8 @@ struct MangoClient {
     width: i32,
     height: i32,
     #[serde(default)]
+    tags: Vec<i64>,
+    #[serde(default)]
     is_floating: bool,
     #[serde(default)]
     is_fullscreen: bool,
@@ -183,6 +185,8 @@ fn parse_client(client: MangoClient, require_visible: bool) -> Option<WindowInfo
         // Mango stacks overlay clients above fullscreen clients by default.
         fullscreen_layer: client.is_fullscreen,
         overlay_layer: client.is_overlay,
+        // Mango reserves tag 0 for the special workspace.
+        special_workspace_layer: client.tags.contains(&0),
         // Mango exposes the focused client but does not expose its fstack order
         // through IPC. Do not pretend that all-clients order is focus history.
         focus_history_id: client.is_focused.then_some(0),
@@ -253,10 +257,10 @@ mod tests {
             "clients": [
                 {"id": 7, "title": "focused", "appid": "kitty", "x": 0, "y": 0,
                  "width": 800, "height": 600, "is_visible": true, "is_focused": true,
-                 "is_fullscreen": true},
+                 "is_fullscreen": true, "tags": [0]},
                 {"id": 8, "title": "unfocused", "appid": "firefox", "x": 0, "y": 0,
                  "width": 800, "height": 600, "is_visible": true, "is_focused": false,
-                 "is_floating": true, "is_overlay": true},
+                 "is_floating": true, "is_overlay": true, "is_global": true, "tags": [1]},
                 {"id": 9, "title": "hidden", "appid": "foot", "x": 0, "y": 0,
                  "width": 800, "height": 600, "is_visible": false, "is_focused": false}
             ]
@@ -272,11 +276,13 @@ mod tests {
         assert_eq!(windows[0].address, 7);
         assert!(windows[0].fullscreen_layer);
         assert!(!windows[0].overlay_layer);
+        assert!(windows[0].special_workspace_layer);
         assert_eq!(windows[0].focus_history_id, Some(0));
         assert_eq!(windows[1].class, "firefox");
         assert!(windows[1].floating);
         assert!(!windows[1].fullscreen_layer);
         assert!(windows[1].overlay_layer);
+        assert!(!windows[1].special_workspace_layer);
         assert_eq!(windows[1].focus_history_id, None);
     }
 }

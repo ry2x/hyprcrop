@@ -65,6 +65,7 @@ impl CompositorBackend for Backend {
                     floating: false,
                     fullscreen_layer: false,
                     overlay_layer: false,
+                    special_workspace_layer: false,
                     focus_history_id: Some(0),
                     address: 0,
                 })
