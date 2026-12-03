@@ -1,8 +1,9 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::domain::constants::FREEZE_LAYER_NAMESPACE;
 use crate::domain::error::{AppError, Result};
@@ -51,16 +52,28 @@ pub struct HyprActiveWindow {
 }
 
 impl HyprActiveWindow {
-    pub(crate) fn find_window<'a>(&self, windows: &'a [WindowInfo]) -> Option<&'a WindowInfo> {
-        let active_address = parse_window_address(&self.address).filter(|address| *address != 0);
-        windows.iter().find(|window| match active_address {
-            Some(address) => window.address == address,
-            None => {
-                window.rect.x == self.at[0]
-                    && window.rect.y == self.at[1]
-                    && window.rect.w == self.size[0]
-                    && window.rect.h == self.size[1]
-            }
+    pub(crate) fn into_window_info(self) -> Result<WindowInfo> {
+        if self.size[0] <= 0 || self.size[1] <= 0 {
+            return Err(AppError::CompositorProtocol(
+                "Hyprland focused window has invalid geometry".to_owned(),
+            ));
+        }
+        Ok(WindowInfo {
+            rect: ScreenRect {
+                x: self.at[0],
+                y: self.at[1],
+                w: self.size[0],
+                h: self.size[1],
+            },
+            title: String::new(),
+            class: String::new(),
+            floating: false,
+            pinned: false,
+            fullscreen_layer: false,
+            overlay_layer: false,
+            special_workspace_layer: false,
+            focus_history_id: Some(0),
+            address: parse_window_address(&self.address).unwrap_or_default(),
         })
     }
 }
@@ -82,6 +95,151 @@ fn hyprland_socket_path() -> Result<PathBuf> {
         }
     }
     Ok(PathBuf::from(format!("/tmp/hypr/{}/.socket.sock", sig)))
+}
+
+/// Return whether Hyprland's IPC socket can be reached without issuing a query.
+pub fn is_available() -> bool {
+    let Ok(path) = hyprland_socket_path() else {
+        return false;
+    };
+    UnixStream::connect(&path).is_ok()
+}
+
+/// Tracks workspace and output changes on the Hyprland event socket.
+pub(crate) struct WorkspaceEvents {
+    stream: BufReader<UnixStream>,
+    partial_line: Vec<u8>,
+    marker_id: u32,
+    sync: WorkspaceEventSync,
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceEventSync {
+    Lua,
+    Legacy,
+    // Older Hyprland versions publish events but lack the custom dispatcher.
+    Passive,
+}
+
+impl WorkspaceEvents {
+    pub(crate) fn connect() -> Result<Self> {
+        let path = hyprland_socket_path()?.with_file_name(".socket2.sock");
+        let stream = UnixStream::connect(path)
+            .map_err(|e| AppError::HyprlandIpc("connect to workspace events".into(), e))?;
+        stream
+            .set_read_timeout(Some(EVENT_MARKER_TIMEOUT))
+            .map_err(|e| AppError::HyprlandIpc("set workspace event timeout".into(), e))?;
+        let mut events = Self {
+            stream: BufReader::new(stream),
+            partial_line: Vec::new(),
+            marker_id: 0,
+            sync: WorkspaceEventSync::Lua,
+        };
+
+        // A Unix socket connection may still be queued for accept. Receiving a
+        // marker proves Hyprland is broadcasting to us before the first snapshot.
+        if let Err(error) = events.changed() {
+            match error {
+                AppError::HyprlandIpc(_, ref e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    events.changed()?;
+                }
+                _ => return Err(error),
+            }
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn changed(&mut self) -> Result<bool> {
+        let marker = self.send_marker()?;
+        // A marker fences earlier events, including any whose delivery was
+        // pending when the final IPC snapshot returned. Older versions can only
+        // supply events already readable here, backed by the same two snapshots.
+        read_workspace_events(&mut self.stream, &mut self.partial_line, marker.as_deref())
+            .map_err(|e| AppError::HyprlandIpc("read workspace events".into(), e))
+    }
+
+    fn send_marker(&mut self) -> Result<Option<Vec<u8>>> {
+        if matches!(self.sync, WorkspaceEventSync::Passive) {
+            return Ok(None);
+        }
+        self.marker_id += 1;
+        let marker = format!("hyprcrop-freeze-{}-{}", std::process::id(), self.marker_id);
+        if matches!(self.sync, WorkspaceEventSync::Lua) {
+            let response = hyprland_ipc_raw(&format!("dispatch hl.dsp.event(\"{marker}\")"))?;
+            if !matches!(response.as_slice(), b"ok" | b"ok\n") {
+                self.sync = WorkspaceEventSync::Legacy;
+            }
+        }
+        if matches!(self.sync, WorkspaceEventSync::Legacy) {
+            let response = hyprland_ipc_raw(&format!("dispatch event {marker}"))?;
+            match response.as_slice() {
+                b"ok" | b"ok\n" => {}
+                b"Invalid dispatcher" | b"Invalid dispatcher\n" => {
+                    self.stream.get_ref().set_nonblocking(true).map_err(|e| {
+                        AppError::HyprlandIpc("set up passive workspace events".into(), e)
+                    })?;
+                    self.sync = WorkspaceEventSync::Passive;
+                    return Ok(None);
+                }
+                _ => {
+                    return Err(AppError::HyprlandProtocol(
+                        "Hyprland rejected the Freeze Mode workspace event marker".into(),
+                    ));
+                }
+            }
+        }
+        Ok(Some(format!("custom>>{marker}").into_bytes()))
+    }
+}
+
+const EVENT_MARKER_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn read_workspace_events(
+    stream: &mut impl BufRead,
+    line: &mut Vec<u8>,
+    marker: Option<&[u8]>,
+) -> io::Result<bool> {
+    let deadline = Instant::now() + EVENT_MARKER_TIMEOUT;
+    let mut changed = false;
+    while Instant::now() < deadline {
+        match stream.read_until(b'\n', line) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(_) => {}
+            Err(e) if marker.is_none() && e.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(changed);
+            }
+            Err(e) => return Err(e),
+        }
+        let Some(event) = line.strip_suffix(b"\n") else {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        };
+        if marker == Some(event) {
+            line.clear();
+            return Ok(changed);
+        }
+        changed |= [
+            b"workspace>>".as_slice(),
+            b"workspacev2>>",
+            b"moveworkspace>>",
+            b"moveworkspacev2>>",
+            b"activespecial>>",
+            b"activespecialv2>>",
+            b"pin>>",
+            b"monitoradded>>",
+            b"monitoraddedv2>>",
+            b"monitorremoved>>",
+            b"monitorremovedv2>>",
+        ]
+        .iter()
+        .any(|prefix| event.starts_with(prefix));
+        line.clear();
+    }
+    Err(io::ErrorKind::TimedOut.into())
 }
 
 pub fn hyprland_ipc_raw(cmd: &str) -> Result<Vec<u8>> {
@@ -260,7 +418,12 @@ pub(crate) fn parse_windows(clients: Vec<HyprClient>, monitors: &[MonitorInfo]) 
             let on_special_workspace = monitors
                 .iter()
                 .any(|m| m.special_workspace.as_ref() == Some(&c.workspace));
-            if !on_special_workspace && !monitors.iter().any(|m| m.active_workspace == c.workspace) {
+            // A pinned floating window can stay visible after its special workspace closes.
+            let pinned = c.pinned && c.floating;
+            if !pinned
+                && !on_special_workspace
+                && !monitors.iter().any(|m| m.active_workspace == c.workspace)
+            {
                 return None;
             }
             let w = c.size[0];
@@ -289,9 +452,11 @@ pub(crate) fn parse_windows(clients: Vec<HyprClient>, monitors: &[MonitorInfo]) 
                 title: c.title,
                 class: c.class,
                 floating: c.floating,
-                pinned: c.pinned,
-                on_special_workspace,
-                focus_history_id: c.focus_history_id,
+                pinned,
+                fullscreen_layer: false,
+                overlay_layer: false,
+                special_workspace_layer: on_special_workspace,
+                focus_history_id: Some(c.focus_history_id),
                 address,
             })
         })
@@ -311,6 +476,36 @@ mod tests {
             }"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn workspace_event_markers_cover_round_trips_and_retain_later_events() {
+        let data = b"windowtitle>>a,title\nworkspacev2>>2,2\nworkspacev2>>1,1\ncustom>>first\nscreencast>>0,monitor\ncustom>>second\nmonitoraddedv2>>3,DP-2,display\ncustom>>third\npin>>a,1\npin>>a,0\ncustom>>fourth\n";
+        let stream = &mut &data[..];
+        let mut line = Vec::new();
+        assert!(read_workspace_events(stream, &mut line, Some(b"custom>>first")).unwrap());
+        assert!(!read_workspace_events(stream, &mut line, Some(b"custom>>second")).unwrap());
+        assert!(read_workspace_events(stream, &mut line, Some(b"custom>>third")).unwrap());
+        assert!(read_workspace_events(stream, &mut line, Some(b"custom>>fourth")).unwrap());
+        assert_eq!(
+            read_workspace_events(stream, &mut line, Some(b"custom>>missing"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn passive_workspace_reader_keeps_partial_events() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut stream = BufReader::new(reader);
+        let mut line = Vec::new();
+        writer.write_all(b"workspa").unwrap();
+        assert!(!read_workspace_events(&mut stream, &mut line, None).unwrap());
+        writer.write_all(b"cev2>>2,2\nworkspacev2>>1,1\n").unwrap();
+        assert!(read_workspace_events(&mut stream, &mut line, None).unwrap());
+        assert!(!read_workspace_events(&mut stream, &mut line, None).unwrap());
     }
 
     #[test]
@@ -395,7 +590,8 @@ mod tests {
                 .unwrap();
                 let clients = serde_json::from_value(json!(client_payload)).unwrap();
                 let windows = parse_windows(clients, &parse_monitors(vec![monitor]));
-                let on_special: Vec<_> = windows.iter().map(|w| w.on_special_workspace).collect();
+                let on_special: Vec<_> =
+                    windows.iter().map(|w| w.special_workspace_layer).collect();
                 assert_eq!(on_special, expected);
 
                 // The regular and special windows have identical geometry.
@@ -403,10 +599,63 @@ mod tests {
                     "at": [0, 0], "size": [800, 600], "address": "0x2",
                 }))
                 .unwrap();
-                let address = active.find_window(&windows).map(|window| window.address);
+                let active = active.into_window_info().unwrap();
+                let address = active
+                    .find_matching_window(&windows)
+                    .map(|window| window.address);
                 assert_eq!(address, expected.contains(&true).then_some(2));
+
+                let legacy_active: HyprActiveWindow = serde_json::from_value(json!({
+                    "at": [0, 0], "size": [800, 600],
+                }))
+                .unwrap();
+                assert_eq!(
+                    legacy_active
+                        .into_window_info()
+                        .unwrap()
+                        .find_matching_window(&windows)
+                        .map(|window| window.address),
+                    Some(1)
+                );
             }
         }
+    }
+
+    #[test]
+    fn pinned_window_remains_visible_after_its_special_workspace_closes() {
+        let monitors = serde_json::from_str(
+            r#"[{
+                "x": 0, "y": 0, "width": 1920, "height": 1080,
+                "name": "DP-1", "focused": true,
+                "activeWorkspace": {"address": "1", "id": 1},
+                "specialWorkspace": {"address": "", "type": "", "name": ""}
+            }]"#,
+        )
+        .unwrap();
+        let clients = serde_json::from_str(
+            r#"[
+                {
+                    "hidden": false, "at": [0, 0], "size": [800, 600],
+                    "title": "Pinned", "class": "app", "floating": true,
+                    "pinned": true, "focusHistoryID": 0, "address": "0x1",
+                    "workspace": {"address": "special:tools"}
+                },
+                {
+                    "hidden": false, "at": [0, 0], "size": [800, 600],
+                    "title": "Unpinned", "class": "app", "floating": true,
+                    "pinned": false, "focusHistoryID": 1, "address": "0x2",
+                    "workspace": {"address": "special:tools"}
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let windows = parse_windows(clients, &parse_monitors(monitors));
+
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].address, 1);
+        assert!(windows[0].pinned);
+        assert!(!windows[0].special_workspace_layer);
     }
 
     #[test]

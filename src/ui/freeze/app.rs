@@ -1,7 +1,10 @@
 use std::{
+    cell::Cell,
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+
+use super::{FontStatus, FontWarmup};
 
 use iced::{
     ContentFit, Element, Length, Point, Rectangle, Subscription, Task, Theme,
@@ -22,6 +25,79 @@ use crate::domain::config::{
 pub use crate::domain::state::CaptureMode;
 use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
 
+/// Draw the toolbar controls while the configured text glyphs are unavailable.
+struct ToolbarIcon {
+    mode: Option<CaptureMode>,
+    color: iced::Color,
+}
+
+impl canvas::Program<Message> for ToolbarIcon {
+    type State = ();
+
+    fn draw(
+        &self,
+        _: &Self::State,
+        renderer: &iced::Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<canvas::Geometry<iced::Renderer>> {
+        // Cached geometry avoids the renderer's empty text group and font lookup.
+        let geometry = canvas::Cache::new().draw(renderer, bounds.size(), |frame| {
+            let size = bounds.width.min(bounds.height);
+            let point = |x: f32, y: f32| Point::new(x * size, y * size);
+            let rect = |x, y, w: f32, h: f32| {
+                canvas::Path::rectangle(point(x, y), iced::Size::new(w * size, h * size))
+            };
+            let icon = match self.mode {
+                Some(CaptureMode::Crop) => canvas::Path::new(|path| {
+                    path.move_to(point(0.28, 0.12));
+                    path.line_to(point(0.28, 0.72));
+                    path.line_to(point(0.88, 0.72));
+                    path.move_to(point(0.12, 0.28));
+                    path.line_to(point(0.72, 0.28));
+                    path.line_to(point(0.72, 0.88));
+                }),
+                Some(CaptureMode::Window) => {
+                    let line = canvas::Path::line(point(0.16, 0.37), point(0.84, 0.37));
+                    frame.stroke(&line, self.stroke(size));
+                    rect(0.16, 0.18, 0.68, 0.64)
+                }
+                Some(CaptureMode::Monitor) => {
+                    let stand = canvas::Path::new(|path| {
+                        path.move_to(point(0.5, 0.65));
+                        path.line_to(point(0.5, 0.83));
+                        path.move_to(point(0.31, 0.83));
+                        path.line_to(point(0.69, 0.83));
+                    });
+                    frame.stroke(&stand, self.stroke(size));
+                    rect(0.12, 0.18, 0.76, 0.47)
+                }
+                Some(CaptureMode::All) => {
+                    frame.stroke(&rect(0.32, 0.35, 0.56, 0.47), self.stroke(size));
+                    rect(0.12, 0.18, 0.56, 0.47)
+                }
+                None => canvas::Path::new(|path| {
+                    path.move_to(point(0.23, 0.23));
+                    path.line_to(point(0.77, 0.77));
+                    path.move_to(point(0.23, 0.77));
+                    path.line_to(point(0.77, 0.23));
+                }),
+            };
+            frame.stroke(&icon, self.stroke(size));
+        });
+        vec![geometry]
+    }
+}
+
+impl ToolbarIcon {
+    fn stroke(&self, size: f32) -> canvas::Stroke<'static> {
+        canvas::Stroke::default()
+            .with_color(self.color)
+            .with_width(size * 0.08)
+    }
+}
+
 // ── FreezeSelection ───────────────────────────────────────────────────────────
 
 /// The final capture decision returned from the freeze UI.
@@ -29,7 +105,7 @@ use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, W
 pub enum FreezeSelection {
     /// Crop a rectangular region from the frozen monitor image (crop / monitor modes).
     Region(ScreenRect),
-    /// Capture a specific toplevel window via `hyprland-toplevel-export-v1`.
+    /// Capture a specific window; the compositor backend may use direct export.
     /// Carries full window metadata for title+class matching in the v2 protocol.
     ToplevelWindow(WindowInfo),
 }
@@ -71,11 +147,14 @@ pub struct SelectionCanvas {
     /// Canvas coordinates are local (0,0 = top-left of this monitor).
     /// `canvas_local = global - offset`
     pub monitor_offset: Point,
-    /// Hyprland border style (size + rounding). Applied when drawing and
+    /// Compositor border style (size + rounding). Applied when drawing and
     /// confirming window-mode selections.
     pub border_style: BorderStyle,
     /// User-configured colors for the canvas overlay.
     pub colors: FreezeColors,
+    /// Whether iced's font database is ready. Text is omitted until it is, so
+    /// the first frozen frame is not blocked on the font scan.
+    pub text_ready: bool,
 }
 
 // Canvas-internal mutable state
@@ -84,6 +163,39 @@ pub struct CanvasState {
     phase: DrawPhase,
     cursor: Point,
     hovered: Option<HoveredTarget>,
+    /// Cached canvas geometry.
+    ///
+    /// iced's canvas always registers a text group when the geometry is live,
+    /// even when it contains no text, and iced_wgpu initialises the (expensive)
+    /// system font database before inspecting that group. Caching keeps the
+    /// first frames text-free so the frozen image can present before the font
+    /// scan finishes; labels are drawn once `text_ready` flips.
+    cache: canvas::Cache,
+    /// Inputs that invalidate the cached geometry when they change.
+    last_mode: Cell<Option<CaptureMode>>,
+    last_text_ready: Cell<Option<bool>>,
+}
+
+impl CanvasState {
+    /// Clears the cached geometry when a drawing input changed.
+    ///
+    /// Returns `true` when the cache was invalidated.
+    fn invalidate_if_needed(&self, mode: CaptureMode, text_ready: bool) -> bool {
+        let mut invalidated = false;
+
+        if self.last_mode.get() != Some(mode) {
+            self.cache.clear();
+            self.last_mode.set(Some(mode));
+            invalidated = true;
+        }
+        if self.last_text_ready.get() != Some(text_ready) {
+            self.cache.clear();
+            self.last_text_ready.set(Some(text_ready));
+            invalidated = true;
+        }
+
+        invalidated
+    }
 }
 
 #[derive(Default)]
@@ -114,6 +226,7 @@ impl canvas::Program<Message> for SelectionCanvas {
                 }
                 match &state.phase {
                     DrawPhase::Cropping { .. } => {
+                        state.cache.clear();
                         return Some(canvas::Action::request_redraw());
                     }
                     DrawPhase::Idle => {
@@ -140,6 +253,7 @@ impl canvas::Program<Message> for SelectionCanvas {
                             _ => None,
                         };
                         if state.hovered != prev {
+                            state.cache.clear();
                             return Some(canvas::Action::request_redraw());
                         }
                     }
@@ -149,6 +263,7 @@ impl canvas::Program<Message> for SelectionCanvas {
             canvas::Event::Mouse(mouse::Event::CursorLeft) => {
                 if state.hovered.is_some() {
                     state.hovered = None;
+                    state.cache.clear();
                     return Some(canvas::Action::request_redraw());
                 }
             }
@@ -158,6 +273,7 @@ impl canvas::Program<Message> for SelectionCanvas {
                     CaptureMode::Crop => {
                         if let Some(p) = pos {
                             state.phase = DrawPhase::Cropping { start: p };
+                            state.cache.clear();
                             return Some(canvas::Action::request_redraw().and_capture());
                         }
                     }
@@ -195,6 +311,7 @@ impl canvas::Program<Message> for SelectionCanvas {
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if let DrawPhase::Cropping { start } = state.phase {
                     state.phase = DrawPhase::Idle;
+                    state.cache.clear();
                     let local_rect = points_to_rect(start, state.cursor);
                     if local_rect.w >= 5 && local_rect.h >= 5 {
                         // Convert canvas-local coords to global logical space for crop
@@ -227,60 +344,82 @@ impl canvas::Program<Message> for SelectionCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry<iced::Renderer>> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        // Invalidate the cache when anything the drawing depends on changes.
+        // `text_ready` flips when the background font scan finishes, at which
+        // point labels may be added. Returns a *cached* geometry: unlike a live
+        // geometry, it emits no empty text group, so the first frames do not
+        // initialise the font database.
+        state.invalidate_if_needed(self.mode, self.text_ready);
 
-        frame.fill(
-            &canvas::Path::rectangle(Point::ORIGIN, bounds.size()),
-            to_iced(self.colors.overlay.background),
-        );
+        let geometry = state.cache.draw(renderer, bounds.size(), |frame| {
+            frame.fill(
+                &canvas::Path::rectangle(Point::ORIGIN, bounds.size()),
+                to_iced(self.colors.overlay.background),
+            );
 
-        match self.mode {
-            CaptureMode::Crop => {
-                if let DrawPhase::Cropping { start } = state.phase {
-                    draw_selection(&mut frame, start, state.cursor, &self.colors.crop_frame);
+            match self.mode {
+                CaptureMode::Crop => {
+                    if let DrawPhase::Cropping { start } = state.phase {
+                        draw_selection(
+                            frame,
+                            start,
+                            state.cursor,
+                            &self.colors.crop_frame,
+                            self.text_ready,
+                        );
+                    }
                 }
+                CaptureMode::Window => {
+                    let show_text = self.text_ready;
+                    for (i, win) in self.windows.iter().enumerate() {
+                        draw_highlight(
+                            frame,
+                            win.rect,
+                            state.hovered == Some(HoveredTarget::Window(i)),
+                            if show_text { win.title.as_str() } else { "" },
+                            self.monitor_offset,
+                            self.border_style,
+                            &self.colors.window_frame,
+                        );
+                    }
+                    // Layer surfaces are at overlay level — draw on top of windows
+                    for (i, layer) in self.layers.iter().enumerate() {
+                        draw_highlight(
+                            frame,
+                            layer.rect,
+                            state.hovered == Some(HoveredTarget::Layer(i)),
+                            if show_text {
+                                layer.namespace.as_str()
+                            } else {
+                                ""
+                            },
+                            self.monitor_offset,
+                            BorderStyle::default(),
+                            &self.colors.window_frame,
+                        );
+                    }
+                }
+                CaptureMode::Monitor => {
+                    for (i, mon) in self.monitors.iter().enumerate() {
+                        draw_monitor_highlight(
+                            frame,
+                            mon.rect,
+                            state.hovered == Some(HoveredTarget::Monitor(i)),
+                            if self.text_ready {
+                                mon.name.as_str()
+                            } else {
+                                ""
+                            },
+                            self.monitor_offset,
+                            &self.colors.monitor_frame,
+                        );
+                    }
+                }
+                CaptureMode::All => {}
             }
-            CaptureMode::Window => {
-                for (i, win) in self.windows.iter().enumerate() {
-                    draw_highlight(
-                        &mut frame,
-                        win.rect,
-                        state.hovered == Some(HoveredTarget::Window(i)),
-                        &win.title,
-                        self.monitor_offset,
-                        self.border_style,
-                        &self.colors.window_frame,
-                    );
-                }
-                // Layer surfaces are at overlay level — draw on top of windows
-                for (i, layer) in self.layers.iter().enumerate() {
-                    draw_highlight(
-                        &mut frame,
-                        layer.rect,
-                        state.hovered == Some(HoveredTarget::Layer(i)),
-                        &layer.namespace,
-                        self.monitor_offset,
-                        BorderStyle::default(),
-                        &self.colors.window_frame,
-                    );
-                }
-            }
-            CaptureMode::Monitor => {
-                for (i, mon) in self.monitors.iter().enumerate() {
-                    draw_monitor_highlight(
-                        &mut frame,
-                        mon.rect,
-                        state.hovered == Some(HoveredTarget::Monitor(i)),
-                        &mon.name,
-                        self.monitor_offset,
-                        &self.colors.monitor_frame,
-                    );
-                }
-            }
-            CaptureMode::All => {}
-        }
+        });
 
-        vec![frame.into_geometry()]
+        vec![geometry]
     }
 
     fn mouse_interaction(
@@ -318,6 +457,8 @@ pub struct AppStateConfig {
     pub initial_mode: CaptureMode,
     pub colors: FreezeColors,
     pub freeze_buttons: FreezeButtons,
+    /// Background font scan shared with `run_freeze`.
+    pub fonts: FontWarmup,
 }
 
 pub struct AppState {
@@ -344,6 +485,8 @@ pub struct AppState {
     border_style: BorderStyle,
     colors: FreezeColors,
     freeze_buttons: FreezeButtons,
+    /// Shared with the background font warm-up thread launched by `run_freeze`.
+    fonts: FontWarmup,
 }
 
 impl AppState {
@@ -363,7 +506,17 @@ impl AppState {
             border_style: cfg.border_style,
             colors: cfg.colors,
             freeze_buttons: cfg.freeze_buttons,
+            fonts: cfg.fonts,
         }
+    }
+
+    /// Whether the font database is loaded and safe to shape text with.
+    ///
+    /// Text widgets are withheld until this returns `true` so that the first
+    /// frozen frame can be presented without waiting for the font scan. A failed
+    /// scan leaves text disabled for the session rather than retrying.
+    fn text_ready(&self) -> bool {
+        self.fonts.is_ready()
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -389,9 +542,19 @@ impl AppState {
             Message::Cancel => {
                 return iced::exit();
             }
-            Message::Tick => {
-                self.repaint_ticks = self.repaint_ticks.saturating_sub(1);
-            }
+            Message::Tick => match self.fonts.status() {
+                FontStatus::Pending => {
+                    // Keep requesting frames while the font database is loading so
+                    // the configured glyphs appear as soon as they can be shaped,
+                    // without waiting for the next user interaction.
+                    self.repaint_ticks = self.repaint_ticks.max(1);
+                }
+                // A failed scan never produces text; stop the frame loop instead
+                // of rendering indefinitely for widgets that cannot appear.
+                FontStatus::Ready | FontStatus::Failed => {
+                    self.repaint_ticks = self.repaint_ticks.saturating_sub(1);
+                }
+            },
             // Layershell control variants generated by macro — no-op
             _ => {}
         }
@@ -422,6 +585,7 @@ impl AppState {
             monitor_offset,
             border_style: self.border_style,
             colors: self.colors,
+            text_ready: self.text_ready(),
         };
 
         let toolbar = self.toolbar();
@@ -458,14 +622,27 @@ impl AppState {
         }
     }
 
-    /// Builds the toolbar widget, or returns `None` if all buttons are disabled.
+    /// Build the configured controls with text glyphs or font-independent icons.
     fn toolbar(&self) -> Option<Element<'_, Message>> {
         if !self.freeze_buttons.any_visible() {
             return None;
         }
 
         let glyph_size = self.glyphs.size;
-        let btn = |label: &str, mode: CaptureMode, active: bool| {
+        let label = |glyph: &str, mode, color| -> Element<'static, Message> {
+            if self.text_ready() {
+                Text::new(glyph.to_owned()).size(glyph_size).into()
+            } else {
+                Canvas::new(ToolbarIcon {
+                    mode,
+                    color: to_iced(color),
+                })
+                .width(glyph_size)
+                .height(glyph_size)
+                .into()
+            }
+        };
+        let btn = |glyph: &str, mode: CaptureMode, active: bool| {
             let btn_colors = self.colors.button;
             let (base_bg, base_text) = if active {
                 (btn_colors.active_background, btn_colors.active_text)
@@ -474,7 +651,7 @@ impl AppState {
             };
             let hover_bg = btn_colors.hover_background;
             let hover_text = btn_colors.hover_text;
-            button(Text::new(label.to_owned()).size(glyph_size))
+            button(label(glyph, Some(mode), base_text))
                 .on_press(Message::ModeSelected(mode))
                 .style(move |_theme, status| {
                     let (bg, text) = match status {
@@ -500,7 +677,7 @@ impl AppState {
             let idle_text = cancel_colors.idle_text;
             let hover_bg = cancel_colors.hover_background;
             let hover_text = cancel_colors.hover_text;
-            button(Text::new(self.glyphs.cancel.as_str()).size(glyph_size))
+            button(label(&self.glyphs.cancel, None, idle_text))
                 .on_press(Message::Cancel)
                 .style(move |_theme, status| {
                     let (bg, text) = match status {
@@ -624,7 +801,13 @@ fn to_iced(c: RgbaColor) -> iced::Color {
     iced::Color::from_rgba(c.0[0], c.0[1], c.0[2], c.0[3])
 }
 
-fn draw_selection(frame: &mut canvas::Frame, start: Point, end: Point, colors: &CropFrameColors) {
+fn draw_selection(
+    frame: &mut canvas::Frame,
+    start: Point,
+    end: Point,
+    colors: &CropFrameColors,
+    text_ready: bool,
+) {
     let x = start.x.min(end.x);
     let y = start.y.min(end.y);
     let w = (start.x - end.x).abs();
@@ -643,6 +826,10 @@ fn draw_selection(frame: &mut canvas::Frame, start: Point, end: Point, colors: &
             .with_color(to_iced(colors.stroke))
             .with_width(1.5),
     );
+
+    if !text_ready {
+        return;
+    }
 
     frame.fill_text(canvas::Text {
         content: format!("{} × {}", w as i32, h as i32),
@@ -832,12 +1019,12 @@ fn hit_index(
     border_size: u32,
 ) -> Option<usize> {
     let p = pos?;
-    // Convert canvas-local cursor to global for comparison with hyprctl rects
+    // Convert canvas-local cursor to global for comparison with compositor rects
     let gx = p.x + offset.x;
     let gy = p.y + offset.y;
 
-    // Pinned windows overlay special workspaces, which overlay regular windows.
-    // Within each group, floating windows precede the most recently focused.
+    // Hyprland draws pinned windows in one pass above the special workspace.
+    // Within that pass, the last window in the client list is topmost.
     windows
         .iter()
         .enumerate()
@@ -848,12 +1035,26 @@ fn hit_index(
                 && gy >= r.y as f32
                 && gy < (r.y + r.h) as f32
         })
-        .min_by_key(|(_, w)| {
+        .min_by_key(|(index, w)| {
+            if w.pinned {
+                return (None, windows.len() - *index);
+            }
+            let layer_rank = if w.overlay_layer {
+                0
+            } else if w.fullscreen_layer {
+                1
+            } else if w.floating {
+                2
+            } else {
+                3
+            };
             (
-                !w.pinned,
-                !w.on_special_workspace,
-                !w.floating,
-                w.focus_history_id,
+                Some((
+                    !w.special_workspace_layer,
+                    layer_rank,
+                    w.focus_history_id.unwrap_or(i64::MAX),
+                )),
+                *index,
             )
         })
         .map(|(i, _)| i)
@@ -896,6 +1097,7 @@ pub fn app_subscription(state: &AppState) -> Subscription<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::types::WorkspaceId;
     use crate::platform::system::hyprland::{parse_monitors, parse_windows};
     use serde_json::json;
 
@@ -933,5 +1135,202 @@ mod tests {
                 Some(expected),
             );
         }
+    }
+
+    fn overlapping_windows() -> [WindowInfo; 2] {
+        [
+            WindowInfo {
+                rect: ScreenRect {
+                    x: 100,
+                    y: 100,
+                    w: 200,
+                    h: 150,
+                },
+                title: String::new(),
+                class: String::new(),
+                floating: true,
+                pinned: false,
+                fullscreen_layer: false,
+                overlay_layer: false,
+                special_workspace_layer: false,
+                focus_history_id: None,
+                address: 1,
+            },
+            WindowInfo {
+                rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 600,
+                },
+                title: String::new(),
+                class: String::new(),
+                floating: false,
+                pinned: false,
+                fullscreen_layer: true,
+                overlay_layer: false,
+                special_workspace_layer: false,
+                focus_history_id: Some(0),
+                address: 2,
+            },
+        ]
+    }
+
+    #[test]
+    fn fullscreen_window_wins_hit_test_over_floating_window() {
+        let windows = overlapping_windows();
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
+    }
+
+    #[test]
+    fn overlay_window_wins_hit_test_over_fullscreen_window() {
+        let mut windows = overlapping_windows();
+        windows[0].overlay_layer = true;
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(0));
+    }
+
+    #[test]
+    fn pinned_hit_test_uses_stack_order_across_workspaces() {
+        let mut windows = overlapping_windows();
+        for window in &mut windows {
+            window.pinned = true;
+            window.floating = true;
+            window.fullscreen_layer = false;
+        }
+        windows[0].special_workspace_layer = true;
+        windows[0].focus_history_id = Some(0);
+        windows[1].focus_history_id = Some(1);
+
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
+    }
+
+    #[test]
+    fn special_workspace_fullscreen_wins_hit_test_over_normal_overlay() {
+        let mut windows = overlapping_windows();
+        // The global overlay stays visible to IPC when the special workspace is active.
+        windows[0].overlay_layer = true;
+        windows[1].special_workspace_layer = true;
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
+    }
+
+    fn test_state(fonts: FontWarmup) -> AppState {
+        AppState::new(AppStateConfig {
+            monitor_images: vec![image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255])],
+            focused_monitor_idx: 0,
+            window_to_monitor: HashMap::new(),
+            windows: Arc::new(Vec::new()),
+            layers: Arc::new(Vec::new()),
+            monitors: Arc::new(vec![MonitorInfo {
+                rect: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    w: 100,
+                    h: 100,
+                },
+                name: "eDP-1".to_string(),
+                focused: true,
+                active_workspace: WorkspaceId::Legacy { id: 1 },
+                special_workspace: None,
+            }]),
+            result: Arc::new(Mutex::new(None)),
+            glyphs: FreezeGlyphs::default(),
+            toolbar_position: ToolbarPosition::default(),
+            border_style: BorderStyle::default(),
+            initial_mode: CaptureMode::Crop,
+            colors: FreezeColors::default(),
+            freeze_buttons: FreezeButtons::default(),
+            fonts,
+        })
+    }
+
+    #[test]
+    fn all_control_remains_available_without_fonts() {
+        for status in [FontStatus::Pending, FontStatus::Failed] {
+            let mut state = test_state(FontWarmup::with_status(status));
+            state.freeze_buttons = FreezeButtons {
+                crop: false,
+                window: false,
+                monitor: false,
+                all: true,
+                cancel: false,
+            };
+            state.mode = CaptureMode::All;
+            assert!(!state.text_ready());
+            assert!(state.toolbar().is_some());
+            let _ = state.update(Message::ModeSelected(CaptureMode::All));
+            assert!(matches!(*state.result.lock().unwrap(), Some(None)));
+        }
+    }
+
+    #[test]
+    fn toolbar_appears_once_fonts_are_ready() {
+        let state = test_state(FontWarmup::with_status(FontStatus::Ready));
+        assert!(state.text_ready());
+        assert!(state.toolbar().is_some());
+    }
+
+    #[test]
+    fn failed_font_warmup_keeps_text_disabled() {
+        let state = test_state(FontWarmup::with_status(FontStatus::Failed));
+        assert!(!state.text_ready());
+        assert!(state.toolbar().is_some());
+    }
+
+    #[test]
+    fn pending_fonts_keep_the_frame_loop_alive() {
+        let mut state = test_state(FontWarmup::with_status(FontStatus::Pending));
+        state.repaint_ticks = 0;
+
+        let _ = state.update(Message::Tick);
+        assert_eq!(
+            state.repaint_ticks, 1,
+            "a frame must be requested while fonts load"
+        );
+
+        state.fonts.set_status(FontStatus::Ready);
+        let _ = state.update(Message::Tick);
+        assert_eq!(
+            state.repaint_ticks, 0,
+            "the frame loop must stop once fonts are ready"
+        );
+    }
+
+    #[test]
+    fn failed_font_warmup_does_not_keep_rendering() {
+        let mut state = test_state(FontWarmup::with_status(FontStatus::Failed));
+        state.repaint_ticks = 0;
+
+        let _ = state.update(Message::Tick);
+        assert_eq!(
+            state.repaint_ticks, 0,
+            "no frames are needed for text that cannot be shaped"
+        );
+    }
+
+    #[test]
+    fn canvas_cache_invalidates_only_when_drawing_inputs_change() {
+        let state = CanvasState::default();
+
+        assert!(
+            state.invalidate_if_needed(CaptureMode::Crop, false),
+            "the first draw must populate the cache"
+        );
+        assert!(
+            !state.invalidate_if_needed(CaptureMode::Crop, false),
+            "unchanged inputs must reuse the cached geometry"
+        );
+        assert!(
+            state.invalidate_if_needed(CaptureMode::Window, false),
+            "a mode change must invalidate the cache"
+        );
+        assert!(
+            state.invalidate_if_needed(CaptureMode::Window, true),
+            "font readiness must invalidate the cache so labels appear"
+        );
+        assert!(!state.invalidate_if_needed(CaptureMode::Window, true));
     }
 }
