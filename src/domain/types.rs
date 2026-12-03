@@ -42,6 +42,8 @@ pub struct WindowInfo {
     /// Used to match `zwlr_foreign_toplevel_handle_v1` when capturing via v2 protocol.
     pub class: String,
     pub floating: bool,
+    /// Pinned floating windows are drawn above special workspaces.
+    pub pinned: bool,
     /// Whether to rank this window in a fullscreen layer above floating windows.
     pub fullscreen_layer: bool,
     /// Whether to rank this window in an overlay layer above fullscreen windows.
@@ -55,12 +57,26 @@ pub struct WindowInfo {
     pub address: u64,
 }
 
+impl WindowInfo {
+    pub(crate) fn find_matching_window<'a>(&self, windows: &'a [Self]) -> Option<&'a Self> {
+        windows.iter().find(|window| {
+            if self.address == 0 {
+                window.rect == self.rect
+            } else {
+                window.address == self.address
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub rect: ScreenRect,
     pub name: String,
     pub focused: bool,
     pub active_workspace: WorkspaceId,
+    /// The special workspace currently shown over this monitor, if any.
+    pub special_workspace: Option<WorkspaceId>,
 }
 
 /// A workspace address or a numeric ID used by legacy Hyprland and MangoWM.

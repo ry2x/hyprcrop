@@ -71,30 +71,7 @@ impl CompositorBackend for Backend {
 
     fn active_window(self) -> Result<WindowInfo> {
         match self {
-            Self::Hyprland => {
-                let active = hyprland::get_active_window()?;
-                if active.size[0] <= 0 || active.size[1] <= 0 {
-                    return Err(AppError::CompositorProtocol(
-                        "Hyprland focused window has invalid geometry".to_owned(),
-                    ));
-                }
-                Ok(WindowInfo {
-                    rect: crate::domain::types::ScreenRect {
-                        x: active.at[0],
-                        y: active.at[1],
-                        w: active.size[0],
-                        h: active.size[1],
-                    },
-                    title: String::new(),
-                    class: String::new(),
-                    floating: false,
-                    fullscreen_layer: false,
-                    overlay_layer: false,
-                    special_workspace_layer: false,
-                    focus_history_id: Some(0),
-                    address: 0,
-                })
-            }
+            Self::Hyprland => hyprland::get_active_window()?.into_window_info(),
             Self::Mango => mango::get_active_window(),
         }
     }

@@ -1023,8 +1023,8 @@ fn hit_index(
     let gx = p.x + offset.x;
     let gy = p.y + offset.y;
 
-    // Rank the special workspace first, then by window layer and focus order.
-    // Use the backend's enumeration order to break ties.
+    // Hyprland draws pinned windows in one pass above the special workspace.
+    // Within that pass, the last window in the client list is topmost.
     windows
         .iter()
         .enumerate()
@@ -1036,6 +1036,9 @@ fn hit_index(
                 && gy < (r.y + r.h) as f32
         })
         .min_by_key(|(index, w)| {
+            if w.pinned {
+                return (None, windows.len() - *index);
+            }
             let layer_rank = if w.overlay_layer {
                 0
             } else if w.fullscreen_layer {
@@ -1046,9 +1049,11 @@ fn hit_index(
                 3
             };
             (
-                !w.special_workspace_layer,
-                layer_rank,
-                w.focus_history_id.unwrap_or(i64::MAX),
+                Some((
+                    !w.special_workspace_layer,
+                    layer_rank,
+                    w.focus_history_id.unwrap_or(i64::MAX),
+                )),
                 *index,
             )
         })
@@ -1093,6 +1098,44 @@ pub fn app_subscription(state: &AppState) -> Subscription<Message> {
 mod tests {
     use super::*;
     use crate::domain::types::WorkspaceId;
+    use crate::platform::system::hyprland::{parse_monitors, parse_windows};
+    use serde_json::json;
+
+    #[test]
+    fn test_pinned_window_over_special_workspace() {
+        for (pinned, expected) in [(true, 0), (false, 1)] {
+            let monitors = serde_json::from_value(json!([{
+                "x": 0, "y": 0, "width": 1920, "height": 1080,
+                "name": "DP-1", "focused": true,
+                "activeWorkspace": {"address": "1", "id": 1},
+                "specialWorkspace": {"address": "special:tools"},
+            }]))
+            .unwrap();
+            let clients = serde_json::from_value(json!([
+                {
+                    "hidden": false, "at": [100, 100], "size": [800, 600],
+                    "title": "Pinned", "class": "app", "floating": true,
+                    "pinned": pinned, "focusHistoryID": 10,
+                    "workspace": {"address": "1", "id": 1},
+                },
+                {
+                    "hidden": false, "at": [100, 100], "size": [800, 600],
+                    "title": "Special", "class": "app", "floating": false,
+                    "focusHistoryID": 0,
+                    "workspace": {"address": "special:tools"},
+                },
+            ]))
+            .unwrap();
+            let windows = parse_windows(clients, &parse_monitors(monitors));
+            assert_eq!(windows.len(), 2);
+            assert_eq!(windows[0].pinned, pinned);
+            assert!(!windows[1].pinned);
+            assert_eq!(
+                hit_index(&windows, Some(Point::new(200.0, 200.0)), Point::ORIGIN, 0),
+                Some(expected),
+            );
+        }
+    }
 
     fn overlapping_windows() -> [WindowInfo; 2] {
         [
@@ -1106,6 +1149,7 @@ mod tests {
                 title: String::new(),
                 class: String::new(),
                 floating: true,
+                pinned: false,
                 fullscreen_layer: false,
                 overlay_layer: false,
                 special_workspace_layer: false,
@@ -1122,6 +1166,7 @@ mod tests {
                 title: String::new(),
                 class: String::new(),
                 floating: false,
+                pinned: false,
                 fullscreen_layer: true,
                 overlay_layer: false,
                 special_workspace_layer: false,
@@ -1144,6 +1189,22 @@ mod tests {
         windows[0].overlay_layer = true;
         let overlap = Some(Point::new(150.0, 150.0));
         assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(0));
+    }
+
+    #[test]
+    fn pinned_hit_test_uses_stack_order_across_workspaces() {
+        let mut windows = overlapping_windows();
+        for window in &mut windows {
+            window.pinned = true;
+            window.floating = true;
+            window.fullscreen_layer = false;
+        }
+        windows[0].special_workspace_layer = true;
+        windows[0].focus_history_id = Some(0);
+        windows[1].focus_history_id = Some(1);
+
+        let overlap = Some(Point::new(150.0, 150.0));
+        assert_eq!(hit_index(&windows, overlap, Point::ORIGIN, 0), Some(1));
     }
 
     #[test]
@@ -1173,6 +1234,7 @@ mod tests {
                 name: "eDP-1".to_string(),
                 focused: true,
                 active_workspace: WorkspaceId::Legacy { id: 1 },
+                special_workspace: None,
             }]),
             result: Arc::new(Mutex::new(None)),
             glyphs: FreezeGlyphs::default(),

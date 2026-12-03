@@ -58,6 +58,7 @@ impl SceneSnapshot {
                     && a.address == b.address
                     && a.class == b.class
                     && a.floating == b.floating
+                    && a.pinned == b.pinned
                     && a.fullscreen_layer == b.fullscreen_layer
                     && a.overlay_layer == b.overlay_layer
                     && a.special_workspace_layer == b.special_workspace_layer
@@ -507,6 +508,7 @@ mod tests {
             name: name.to_string(),
             focused: true,
             active_workspace: WorkspaceId::Legacy { id: 1 },
+            special_workspace: None,
         }
     }
 
@@ -538,6 +540,7 @@ mod tests {
             title: format!("workspace {workspace}"),
             class: "test".into(),
             floating: false,
+            pinned: false,
             fullscreen_layer: false,
             overlay_layer: false,
             special_workspace_layer: false,
@@ -659,6 +662,14 @@ mod tests {
             }
         );
         assert_eq!(frames[0].pixels[0], 2);
+    }
+
+    #[test]
+    fn pinning_a_window_invalidates_the_scene_snapshot() {
+        let before = snapshot(1);
+        let mut after = snapshot(1);
+        after.windows[0].pinned = true;
+        assert!(!before.same_capture_targets(&after));
     }
 
     #[test]

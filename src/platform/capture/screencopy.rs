@@ -719,6 +719,7 @@ mod tests {
             name: name.to_string(),
             focused: false,
             active_workspace: WorkspaceId::Legacy { id: 1 },
+            special_workspace: None,
         }
     }
 

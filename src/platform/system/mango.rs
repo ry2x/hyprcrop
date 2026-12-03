@@ -164,6 +164,7 @@ pub fn get_monitors() -> Result<Vec<MonitorInfo>> {
             active_workspace: WorkspaceId::Legacy {
                 id: monitor.active_tags.first().copied().unwrap_or(0),
             },
+            special_workspace: None,
         })
         .collect())
 }
@@ -186,6 +187,7 @@ fn parse_client(client: MangoClient, require_visible: bool) -> Option<WindowInfo
         title: client.title,
         class: client.appid,
         floating: client.is_floating,
+        pinned: false,
         // Mango stacks overlay clients above fullscreen clients by default.
         fullscreen_layer: client.is_fullscreen,
         overlay_layer: client.is_overlay,

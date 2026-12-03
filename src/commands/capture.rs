@@ -97,12 +97,7 @@ pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
         // compositor, so overlapping windows are NOT included in the result.
         let windows = backend.window_snapshot()?.visible_windows(&monitors);
 
-        if let Some(win) = windows.iter().find(|w| {
-            w.rect.x == active.rect.x
-                && w.rect.y == active.rect.y
-                && w.rect.w == active.rect.w
-                && w.rect.h == active.rect.h
-        }) {
+        if let Some(win) = active.find_matching_window(&windows) {
             let path = cfg.output_path();
             match toplevel_export::capture_toplevel_to_path(win, &path) {
                 Ok(()) => return Ok(path),
