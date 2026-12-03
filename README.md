@@ -11,18 +11,11 @@ that detection.
 
 ## Roadmap
 
-After the v0.5.6 release, the following features are planned:
-
-- [ ] Delete `portal` subcommand.
-- [ ] Add a `window <address>` subcommand to capture a specific window by its address (e.g., `hyprcrop window 0x123456`).
-
-These updates will remove the need for heavy dependencies such as `tokio`, resulting in faster build times.
-After these changes, I will release as v1.0.0, marking the first stable release of HyprCrop!
+- [ ] For v1.0.0, add a `window <address>` subcommand to capture a specific window by its address (e.g., `hyprcrop window 0x123456`).
 
 ## Features
 
 - **Immediate capture** — crop region, active window, focused monitor, or all monitors
-- **Portal capture** — select any window or monitor via xdg-desktop-portal's WM source-picker
 - **Freeze mode** — freeze the screen and interactively select what to capture via an overlay UI (similar to Windows Win+Shift+S Clipping Tool)
 - Automatic clipboard copy via `wl-copy`
 - Desktop notification on success/failure
@@ -35,8 +28,6 @@ After these changes, I will release as v1.0.0, marking the first stable release 
 | **Hyprland**                    | Tested on `v0.5.3` and later; required for Hyprland IPC and direct window export. |
 | **MangoWM**                     | Requires Mango's IPC socket exposed through `MANGO_INSTANCE_SIGNATURE`.         |
 | **libnotify**                   | Required for desktop notifications.                     |
-| **xdg-desktop-portal-wlr/hyprland** | Required for portal capture mode.                    |
-| **pipewire**                    | Required for screen capture.                            |
 | **slurp**                       | Required for interactive region selection in crop mode. |
 | **wl-clipboard**                | Required for copying screenshots to the clipboard.      |
 
@@ -83,7 +74,6 @@ hyprcrop [--config <FILE>] <SUBCOMMAND>
 | :---------------- | :----------------------------------------------------------------------------------- |
 | `crop`            | Select a region with slurp and capture it                                            |
 | `window`          | Capture the active window (geometry via compositor IPC)                              |
-| `portal`          | Capture a selected window or monitor via xdg-desktop-portal (shows WM source-picker) |
 | `monitor`         | Capture the focused monitor                                                          |
 | `all`             | Capture all monitors                                                                 |
 | `freeze`          | Freeze screen and select interactively                                               |
@@ -101,6 +91,9 @@ hyprcrop --config ~/.config/hyprcrop/work.toml freeze
 ```
 
 ### Freeze mode
+
+If a keybinding runs `hyprcrop portal`, change it to `hyprcrop freeze`. Choose
+**Window** or **Monitor** in the toolbar, then click the target to capture it.
 
 Freeze mode overlays the screen and lets you switch capture type via a toolbar:
 
@@ -157,14 +150,11 @@ back to Wayland screencopy cropping.
 | active window | ✅ | ✅ |
 | freeze selection | ✅ | ✅* |
 | direct window capture | Hyprland export | screencopy fallback |
-| portal capture | ✅ | ✅** |
 
 \* MangoWM does not currently expose layer-shell geometry or complete fstack
 ordering through IPC. Freeze Mode uses visible clients and the focused-client
 signal; overlapping unfocused windows may therefore be ambiguous, and panels
 are not separately hit-tested.
-
-\*\* Portal availability depends on the installed desktop portal.
 
 ## Configuration
 

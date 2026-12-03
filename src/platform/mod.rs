@@ -8,7 +8,7 @@
 //!
 //! | Module | Contents |
 //! |---|---|
-//! | [`capture`] | Screenshot capture backends (screencopy / portal) |
+//! | [`capture`] | Wayland screencopy and Hyprland toplevel export backends |
 //! | [`system`] | Thin wrappers for OS commands, clipboard, compositor IPC, and notifications |
 
 pub mod capture;

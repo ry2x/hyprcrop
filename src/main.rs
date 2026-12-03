@@ -28,8 +28,6 @@ enum Commands {
     Crop,
     /// Capture the active window (geometry via compositor IPC)
     Window,
-    /// Capture the window via xdg-desktop-portal (not yet implemented)
-    Portal,
     /// Capture the focused monitor
     Monitor,
     /// Capture all monitors
@@ -52,7 +50,6 @@ fn run(cli: &Cli, cfg: &Config) -> Result<()> {
     match cli.command {
         Commands::Crop => finish(capture::capture_crop(cfg)?, cfg)?,
         Commands::Window => finish(capture::capture_window(cfg)?, cfg)?,
-        Commands::Portal => finish(capture::capture_portal(cfg)?, cfg)?,
         Commands::Monitor => finish(capture::capture_monitor(cfg)?, cfg)?,
         Commands::All => finish(capture::capture_all(cfg)?, cfg)?,
         Commands::Freeze => {

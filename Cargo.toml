@@ -45,14 +45,8 @@ wayland-protocols = { version = "0.32", features = [
     "unstable",
     "wayland-client",
 ] }
-nix = { version = "0.31", features = ["mman", "fs", "poll"] }
+nix = { version = "0.31", features = ["fs", "poll"] }
 memmap2 = "0.9"
-ashpd = { version = "0.13", default-features = false, features = [
-    "tokio",
-    "screencast",
-] }
-tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
-pipewire = "0.9"
 notify-rust = "4.16"
 shell-words = "1.1.1"
 wayland-protocols-hyprland = { version = "1.2", features = [
