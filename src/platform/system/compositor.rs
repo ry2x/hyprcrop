@@ -38,11 +38,7 @@ pub(crate) enum WindowSnapshot {
 impl WindowSnapshot {
     pub(crate) fn visible_windows(self, monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
         match self {
-            Self::Hyprland(clients) => {
-                let active_workspace_ids: Vec<_> =
-                    monitors.iter().map(|m| m.active_workspace_id).collect();
-                hyprland::parse_windows(clients, &active_workspace_ids)
-            }
+            Self::Hyprland(clients) => hyprland::parse_windows(clients, monitors),
             // Mango reports visibility directly, including multiple active tags.
             Self::Mango(windows) => windows,
         }

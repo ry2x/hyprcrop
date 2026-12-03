@@ -1092,6 +1092,7 @@ pub fn app_subscription(state: &AppState) -> Subscription<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::types::WorkspaceId;
 
     fn overlapping_windows() -> [WindowInfo; 2] {
         [
@@ -1171,7 +1172,7 @@ mod tests {
                 },
                 name: "eDP-1".to_string(),
                 focused: true,
-                active_workspace_id: 1,
+                active_workspace: WorkspaceId::Legacy { id: 1 },
             }]),
             result: Arc::new(Mutex::new(None)),
             glyphs: FreezeGlyphs::default(),

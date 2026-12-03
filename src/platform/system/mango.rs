@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::domain::error::{AppError, Result};
-use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
+use crate::domain::types::{
+    BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo, WorkspaceId,
+};
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RETRIES: u32 = 3;
@@ -159,7 +161,9 @@ pub fn get_monitors() -> Result<Vec<MonitorInfo>> {
             focused: monitor.active,
             // Mango uses tags rather than numbered workspaces.  The first active
             // tag is sufficient for the shared field and 0 represents overview.
-            active_workspace_id: monitor.active_tags.first().copied().unwrap_or(0),
+            active_workspace: WorkspaceId::Legacy {
+                id: monitor.active_tags.first().copied().unwrap_or(0),
+            },
         })
         .collect())
 }

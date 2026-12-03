@@ -95,7 +95,7 @@ pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
     if cfg.window_use_toplevel_export && backend.kind() == CompositorKind::Hyprland {
         // Try toplevel_export first — captures the window buffer directly from the
         // compositor, so overlapping windows are NOT included in the result.
-        let windows = backend.windows()?;
+        let windows = backend.window_snapshot()?.visible_windows(&monitors);
 
         if let Some(win) = windows.iter().find(|w| {
             w.rect.x == active.rect.x

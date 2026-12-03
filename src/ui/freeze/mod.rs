@@ -492,6 +492,7 @@ fn resolve_initial_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::types::WorkspaceId;
     use std::sync::{atomic::AtomicUsize, mpsc};
     use std::time::{Duration, Instant};
 
@@ -505,7 +506,7 @@ mod tests {
             },
             name: name.to_string(),
             focused: true,
-            active_workspace_id: 1,
+            active_workspace: WorkspaceId::Legacy { id: 1 },
         }
     }
 
@@ -531,7 +532,7 @@ mod tests {
 
     fn snapshot(workspace: i64) -> SceneSnapshot {
         let mut monitor = monitor("eDP-1");
-        monitor.active_workspace_id = workspace;
+        monitor.active_workspace = WorkspaceId::Legacy { id: workspace };
         let window = WindowInfo {
             rect: monitor.rect,
             title: format!("workspace {workspace}"),
@@ -571,7 +572,7 @@ mod tests {
                 discovery_tx.send(()).unwrap();
                 Ok(|monitors: &[MonitorInfo]| {
                     assert_eq!(reads.load(Ordering::Relaxed), 1);
-                    assert_eq!(monitors[0].active_workspace_id, 2);
+                    assert_eq!(monitors[0].active_workspace, WorkspaceId::Legacy { id: 2 });
                     Ok(vec![captured_frame()])
                 })
             },
@@ -601,7 +602,10 @@ mod tests {
                 Ok(|monitors: &[MonitorInfo]| {
                     captures.fetch_add(1, Ordering::Relaxed);
                     let mut frame = captured_frame();
-                    frame.pixels[0] = monitors[0].active_workspace_id as u8;
+                    let WorkspaceId::Legacy { id } = monitors[0].active_workspace else {
+                        panic!("expected a numeric workspace ID");
+                    };
+                    frame.pixels[0] = id as u8;
                     Ok(vec![frame])
                 })
             },
@@ -610,8 +614,50 @@ mod tests {
         .unwrap();
 
         assert_eq!(captures.load(Ordering::Relaxed), 2);
-        assert_eq!(scene.monitors[0].active_workspace_id, 2);
+        assert_eq!(
+            scene.monitors[0].active_workspace,
+            WorkspaceId::Legacy { id: 2 }
+        );
         assert_eq!(scene.windows[0].title, "workspace 2");
+        assert_eq!(frames[0].pixels[0], 2);
+    }
+
+    #[test]
+    fn named_workspace_switch_discards_the_first_frame() {
+        let reads = AtomicUsize::new(0);
+        let captures = AtomicUsize::new(0);
+        let (scene, frames) = capture_consistent_scene(
+            || {
+                let mut scene = snapshot(1);
+                let address = if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    "work"
+                } else {
+                    "game"
+                };
+                scene.monitors[0].active_workspace = WorkspaceId::Address {
+                    address: address.into(),
+                };
+                Ok(scene)
+            },
+            || {
+                Ok(|_: &[MonitorInfo]| {
+                    let count = captures.fetch_add(1, Ordering::Relaxed) + 1;
+                    let mut frame = captured_frame();
+                    frame.pixels[0] = count as u8;
+                    Ok(vec![frame])
+                })
+            },
+            || Ok(false),
+        )
+        .unwrap();
+
+        assert_eq!(captures.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            scene.monitors[0].active_workspace,
+            WorkspaceId::Address {
+                address: "game".into()
+            }
+        );
         assert_eq!(frames[0].pixels[0], 2);
     }
 

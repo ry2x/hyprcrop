@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use crate::domain::constants::FREEZE_LAYER_NAMESPACE;
 use crate::domain::error::{AppError, Result};
-use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
+use crate::domain::types::{
+    BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo, WorkspaceId,
+};
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -18,19 +20,14 @@ pub struct HyprMonitor {
     pub height: i32,
     pub name: String,
     pub focused: bool,
-    pub active_workspace: HyprWorkspace,
-}
-
-#[derive(Deserialize, Debug)]
-pub struct HyprWorkspace {
-    pub id: i64,
+    pub active_workspace: WorkspaceId,
 }
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct HyprClient {
     pub hidden: bool,
-    pub workspace: HyprWorkspace,
+    pub workspace: WorkspaceId,
     pub at: [i32; 2],
     pub size: [i32; 2],
     pub title: String,
@@ -364,22 +361,19 @@ pub fn parse_monitors(monitors: Vec<HyprMonitor>) -> Vec<MonitorInfo> {
             },
             name: m.name,
             focused: m.focused,
-            active_workspace_id: m.active_workspace.id,
+            active_workspace: m.active_workspace,
         })
         .collect()
 }
 
-pub(crate) fn parse_windows(
-    clients: Vec<HyprClient>,
-    active_workspace_ids: &[i64],
-) -> Vec<WindowInfo> {
+pub(crate) fn parse_windows(clients: Vec<HyprClient>, monitors: &[MonitorInfo]) -> Vec<WindowInfo> {
     clients
         .into_iter()
         .filter_map(|c| {
             if c.hidden {
                 return None;
             }
-            if !active_workspace_ids.contains(&c.workspace.id) {
+            if !monitors.iter().any(|m| m.active_workspace == c.workspace) {
                 return None;
             }
             let w = c.size[0];
@@ -422,6 +416,17 @@ pub(crate) fn parse_windows(
 mod tests {
     use super::*;
 
+    fn legacy_monitor() -> HyprMonitor {
+        serde_json::from_str(
+            r#"{
+                "x": 0, "y": 0, "width": 1920, "height": 1080,
+                "name": "DP-1", "focused": true,
+                "activeWorkspace": {"id": 1, "name": "1"}
+            }"#,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn workspace_event_markers_cover_round_trips_and_retain_later_events() {
         let data = b"windowtitle>>a,title\nworkspacev2>>2,2\nworkspacev2>>1,1\ncustom>>first\nscreencast>>0,monitor\ncustom>>second\nmonitoraddedv2>>3,DP-2,display\ncustom>>third\n";
@@ -453,22 +458,43 @@ mod tests {
 
     #[test]
     fn test_monitor_parsing() {
-        let monitors = vec![HyprMonitor {
-            x: 0,
-            y: 0,
-            width: 1920,
-            height: 1080,
-            name: "DP-1".to_string(),
-            focused: true,
-            active_workspace: HyprWorkspace { id: 1 },
-        }];
-
-        let parsed = parse_monitors(monitors);
+        let parsed = parse_monitors(vec![legacy_monitor()]);
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "DP-1");
         assert_eq!(parsed[0].rect.w, 1920);
         assert!(parsed[0].focused);
-        assert_eq!(parsed[0].active_workspace_id, 1);
+        assert_eq!(parsed[0].active_workspace, WorkspaceId::Legacy { id: 1 });
+    }
+
+    #[test]
+    fn test_named_workspace_without_id() {
+        let monitors = serde_json::from_str(
+            r#"[{
+                "x": 0, "y": 0, "width": 1920, "height": 1080,
+                "name": "DP-1", "focused": true,
+                "activeWorkspace": {"address": "game", "type": "normal", "name": "game"}
+            }]"#,
+        )
+        .unwrap();
+        let clients = serde_json::from_str(
+            r#"[
+                {
+                    "hidden": false, "at": [0, 0], "size": [800, 600],
+                    "title": "Steam", "class": "steam", "floating": false, "focusHistoryID": 0,
+                    "workspace": {"address": "game", "type": "normal", "name": "game"}
+                },
+                {
+                    "hidden": false, "at": [0, 0], "size": [800, 600],
+                    "title": "Other", "class": "app", "floating": false, "focusHistoryID": 1,
+                    "workspace": {"address": "2", "id": 2, "type": "normal", "name": "game"}
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        let windows = parse_windows(clients, &parse_monitors(monitors));
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].class, "steam");
     }
 
     #[test]
@@ -536,7 +562,7 @@ mod tests {
         let clients = vec![
             HyprClient {
                 hidden: false,
-                workspace: HyprWorkspace { id: 1 },
+                workspace: WorkspaceId::Legacy { id: 1 },
                 at: [100, 100],
                 size: [800, 600],
                 title: "Visible Window".to_string(),
@@ -547,7 +573,7 @@ mod tests {
             },
             HyprClient {
                 hidden: true,
-                workspace: HyprWorkspace { id: 1 },
+                workspace: WorkspaceId::Legacy { id: 1 },
                 at: [200, 200],
                 size: [800, 600],
                 title: "Hidden Window".to_string(),
@@ -558,7 +584,7 @@ mod tests {
             },
             HyprClient {
                 hidden: false,
-                workspace: HyprWorkspace { id: 2 },
+                workspace: WorkspaceId::Legacy { id: 2 },
                 at: [300, 300],
                 size: [800, 600],
                 title: "Other Workspace Window".to_string(),
@@ -569,8 +595,7 @@ mod tests {
             },
         ];
 
-        let active_workspaces = vec![1];
-        let parsed = parse_windows(clients, &active_workspaces);
+        let parsed = parse_windows(clients, &parse_monitors(vec![legacy_monitor()]));
 
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].title, "Visible Window");
@@ -585,7 +610,7 @@ mod tests {
         let clients = vec![
             HyprClient {
                 hidden: false,
-                workspace: HyprWorkspace { id: 1 },
+                workspace: WorkspaceId::Legacy { id: 1 },
                 at: [0, 0],
                 size: [100, 100],
                 title: "Win".to_string(),
@@ -596,7 +621,7 @@ mod tests {
             },
             HyprClient {
                 hidden: false,
-                workspace: HyprWorkspace { id: 1 },
+                workspace: WorkspaceId::Legacy { id: 1 },
                 at: [0, 0],
                 size: [100, 100],
                 title: "BadAddr".to_string(),
@@ -606,7 +631,7 @@ mod tests {
                 address: "not_a_hex".to_string(),
             },
         ];
-        let parsed = parse_windows(clients, &[1]);
+        let parsed = parse_windows(clients, &parse_monitors(vec![legacy_monitor()]));
         // Valid address is parsed correctly.
         assert_eq!(parsed[0].address, 0xdeadbeef_u64);
         // Unparseable address falls back to 0; window is still included (not dropped).

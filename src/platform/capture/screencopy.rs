@@ -711,13 +711,14 @@ pub fn save_composed_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::types::WorkspaceId;
 
     fn monitor(name: &str, x: i32, y: i32, w: i32, h: i32) -> MonitorInfo {
         MonitorInfo {
             rect: ScreenRect { x, y, w, h },
             name: name.to_string(),
             focused: false,
-            active_workspace_id: 1,
+            active_workspace: WorkspaceId::Legacy { id: 1 },
         }
     }
 
