@@ -10,6 +10,8 @@ url="https://github.com/ry2x/hyprcrop"
 license=('MIT')
 depends=('slurp' 'wl-clipboard' 'hyprland' 'libnotify')
 makedepends=('rust' 'cargo' 'pkgconf' 'git')
+provides=('hyprcrop')
+conflicts=('hyprcrop')
 source=("$pkgname::git+$url.git#branch=master")
 sha256sums=('SKIP')
 
