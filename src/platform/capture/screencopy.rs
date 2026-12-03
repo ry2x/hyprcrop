@@ -199,14 +199,15 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureSt
                 height,
                 stride,
             } => {
-                // Only 32bpp formats are supported; reject everything else before
-                // allocating any resources to avoid corrupt output downstream.
+                // Reject unsupported layouts before allocating the capture buffer.
                 let shm_format = match format {
                     WEnum::Value(
                         v @ (wl_shm::Format::Argb8888
                         | wl_shm::Format::Xrgb8888
                         | wl_shm::Format::Abgr8888
-                        | wl_shm::Format::Xbgr8888),
+                        | wl_shm::Format::Xbgr8888
+                        | wl_shm::Format::Rgb888
+                        | wl_shm::Format::Bgr888),
                     ) => v,
                     _ => {
                         state.frames[fi_idx].failed = true;
@@ -262,8 +263,30 @@ delegate_noop!(CaptureState: ignore wl_buffer::WlBuffer);
 
 // --- Public capture API ---
 
-/// Helper to extract physical ImageBuffer from FrameInfo.
-fn extract_image(fi: &FrameInfo) -> Result<RgbaImage> {
+/// A physical-resolution monitor capture, tightly packed as RGBA.
+///
+/// The pixels are stored without stride padding so they can be moved directly
+/// into an iced image handle or sampled by deferred composition.
+#[derive(Debug)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Borrowed physical-resolution RGBA pixels used to compose the final image.
+#[derive(Clone, Copy)]
+pub struct FrameRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: &'a [u8],
+}
+
+/// Type alias to reduce verbosity of per-monitor capture return types.
+pub type RgbaImage = ImageBuffer<Rgba<u8>, Vec<u8>>;
+
+/// Convert one captured frame to a tightly-packed RGBA buffer.
+fn frame_rgba(fi: &FrameInfo) -> Result<Vec<u8>> {
     let mmap = fi
         .mmap
         .as_ref()
@@ -271,15 +294,20 @@ fn extract_image(fi: &FrameInfo) -> Result<RgbaImage> {
     let format = fi
         .format
         .ok_or_else(|| AppError::Screencopy(format!("format not set for monitor '{}'", fi.name)))?;
-    let mut img = ImageBuffer::new(fi.width, fi.height);
-    for y in 0..fi.height {
-        let row_offset = y as usize * fi.stride as usize;
-        for x in 0..fi.width {
-            let offset = row_offset + x as usize * 4;
-            img.put_pixel(x, y, wl_shared::read_pixel_rgba(mmap, offset, format));
-        }
-    }
-    Ok(img)
+
+    wl_shared::rgba_pixels(mmap, fi.width, fi.height, fi.stride, format)
+        .map_err(|e| AppError::Screencopy(format!("monitor '{}': {e}", fi.name)))
+}
+
+/// Helper to extract a physical ImageBuffer from a captured frame.
+fn extract_image(fi: &FrameInfo) -> Result<RgbaImage> {
+    let pixels = frame_rgba(fi)?;
+    RgbaImage::from_raw(fi.width, fi.height, pixels).ok_or_else(|| {
+        AppError::Screencopy(format!(
+            "invalid image dimensions for monitor '{}'",
+            fi.name
+        ))
+    })
 }
 
 /// Helper to capture a set of outputs and provide the resulting frames to a closure.
@@ -287,7 +315,17 @@ fn capture_frames<F, R>(names: &[&str], f: F) -> Result<R>
 where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
-    let (mut event_queue, mut state) = init_wayland()?;
+    capture_initialized_frames(init_wayland()?, names, f)
+}
+
+fn capture_initialized_frames<F, R>(
+    (mut event_queue, mut state): (wayland_client::EventQueue<CaptureState>, CaptureState),
+    names: &[&str],
+    f: F,
+) -> Result<R>
+where
+    F: FnOnce(&[FrameInfo]) -> Result<R>,
+{
     let qh = event_queue.handle();
 
     let screencopy_mgr = state
@@ -366,156 +404,462 @@ pub fn capture_monitor(monitor_name: &str) -> Result<RgbaImage> {
     capture_frames(&[monitor_name], |frames| extract_image(&frames[0]))
 }
 
-/// Type alias to reduce verbosity of per-monitor capture return types.
-pub type RgbaImage = ImageBuffer<Rgba<u8>, Vec<u8>>;
-
-/// Capture all monitors and composite them into a single image in **logical pixel space**.
-///
-/// The output dimensions and pixel coordinates match what Hyprland IPC and slurp report,
-/// so crop coordinates can be applied directly without coordinate conversion.
-/// HiDPI monitors are downsampled to their logical size during compositing.
-pub fn capture_all_monitors(monitors: &[MonitorInfo]) -> Result<RgbaImage> {
-    Ok(capture_all_monitors_with_physical(monitors)?.1)
-}
-
-/// Capture all monitors in a **single Wayland session** and return:
-/// - Per-monitor physical-resolution images (in the same order as `monitors`)
-/// - Logical-space composite of all monitors (for crop operations)
-///
-/// Using one session ensures the overlay and the final crop originate from the
-/// same frame, which is critical for the freeze-mode "what you see is what you
-/// save" guarantee.
-pub fn capture_all_monitors_with_physical(
-    monitors: &[MonitorInfo],
-) -> Result<(Vec<RgbaImage>, RgbaImage)> {
+/// Logical bounding box of all monitors: `(min_x, min_y, width, height)`.
+fn logical_bounds(monitors: &[MonitorInfo]) -> Result<(i32, i32, u32, u32)> {
     if monitors.is_empty() {
         return Err(AppError::Wayland(
             "No monitors provided to capture".to_string(),
         ));
     }
 
-    let names: Vec<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
-
-    capture_frames(&names, |frames| {
-        // All monitors are matched (unmatched check above), so bounding box from monitors is safe.
-        let (min_x, min_y, max_x, max_y) = monitors.iter().fold(
-            (i32::MAX, i32::MAX, i32::MIN, i32::MIN),
-            |(mx, my, xx, xy), m| {
-                (
-                    mx.min(m.rect.x),
-                    my.min(m.rect.y),
-                    xx.max(m.rect.x + m.rect.w),
-                    xy.max(m.rect.y + m.rect.h),
-                )
-            },
-        );
-
-        let total_width = (max_x - min_x).max(0) as u32;
-        let total_height = (max_y - min_y).max(0) as u32;
-        let mut master_img = ImageBuffer::new(total_width, total_height);
-
-        // Slot for per-monitor physical images, indexed by position in `monitors`.
-        let mut physical_images: Vec<Option<RgbaImage>> = vec![None; monitors.len()];
-
-        for fi in frames {
-            let (mon_idx, mon_info) = monitors
-                .iter()
-                .enumerate()
-                .find(|(_, m)| m.name == fi.name)
-                .ok_or_else(|| {
-                    AppError::Wayland(format!("Monitor info missing for '{}'", fi.name))
-                })?;
-
-            // --- Physical-resolution image (for HiDPI overlay) ---
-            let phys_img = extract_image(fi)?;
-            physical_images[mon_idx] = Some(phys_img);
-
-            let mmap = fi
-                .mmap
-                .as_ref()
-                .ok_or_else(|| AppError::Screencopy("buffer missing".to_string()))?;
-            let format = fi
-                .format
-                .ok_or_else(|| AppError::Screencopy("format not set".to_string()))?;
-
-            // --- Logical-space composite ---
-            let offset_x = (mon_info.rect.x - min_x) as u32;
-            let offset_y = (mon_info.rect.y - min_y) as u32;
-            let log_w = mon_info.rect.w;
-            let log_h = mon_info.rect.h;
-
-            if log_w <= 0 || log_h <= 0 {
-                return Err(AppError::Wayland(format!(
-                    "Monitor '{}' has invalid dimensions ({}x{}) in Hyprland IPC data",
-                    mon_info.name, log_w, log_h
-                )));
-            }
-            let log_w = log_w as u32;
-            let log_h = log_h as u32;
-
-            // Pre-compute the logical→physical index mapping for each axis.
-            let phys_xs: Vec<u32> = (0..log_w)
-                .map(|lx| {
-                    ((lx as u64 * fi.width as u64 / log_w as u64) as u32)
-                        .min(fi.width.saturating_sub(1))
-                })
-                .collect();
-            let phys_ys: Vec<u32> = (0..log_h)
-                .map(|ly| {
-                    ((ly as u64 * fi.height as u64 / log_h as u64) as u32)
-                        .min(fi.height.saturating_sub(1))
-                })
-                .collect();
-
-            for (ly, &py) in phys_ys.iter().enumerate() {
-                let row_offset = py as usize * fi.stride as usize;
-                for (lx, &px) in phys_xs.iter().enumerate() {
-                    let offset = row_offset + px as usize * 4;
-                    master_img.put_pixel(
-                        offset_x + lx as u32,
-                        offset_y + ly as u32,
-                        wl_shared::read_pixel_rgba(mmap, offset, format),
-                    );
-                }
-            }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for monitor in monitors {
+        let rect = monitor.rect;
+        let invalid_dimensions = || {
+            AppError::Wayland(format!(
+                "Monitor '{}' has invalid geometry: ({}, {}) {}x{}",
+                monitor.name, rect.x, rect.y, rect.w, rect.h
+            ))
+        };
+        if rect.w <= 0 || rect.h <= 0 {
+            return Err(invalid_dimensions());
         }
+        min_x = min_x.min(rect.x);
+        min_y = min_y.min(rect.y);
+        max_x = max_x.max(rect.x.checked_add(rect.w).ok_or_else(invalid_dimensions)?);
+        max_y = max_y.max(rect.y.checked_add(rect.h).ok_or_else(invalid_dimensions)?);
+    }
 
-        let physical_images: Vec<RgbaImage> = physical_images
-            .into_iter()
-            .enumerate()
-            .map(|(i, opt)| {
-                opt.ok_or_else(|| {
-                    AppError::Wayland(format!(
-                        "Physical image missing for monitor '{}'",
-                        monitors[i].name
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+    let overflow =
+        || AppError::Wayland("Monitor layout exceeds the logical coordinate range".into());
+    let width = max_x.checked_sub(min_x).ok_or_else(overflow)?;
+    let height = max_y.checked_sub(min_y).ok_or_else(overflow)?;
+    Ok((min_x, min_y, width as u32, height as u32))
+}
 
-        Ok((physical_images, master_img))
+fn rgba_len(width: u32, height: u32) -> Result<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| {
+            AppError::Screencopy(format!("RGBA image size overflow: {width} × {height}"))
+        })
+}
+
+fn composite_buffer(width: u32, height: u32) -> Result<Vec<u8>> {
+    let len = rgba_len(width, height)?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(len)
+        .map_err(|e| AppError::Screencopy(format!("could not allocate composite image: {e}")))?;
+    output.resize(len, 0);
+    Ok(output)
+}
+
+/// Capture all monitors in a single session and return physical-resolution
+/// frames in the same order as `monitors`.
+///
+/// No logical composite is built: freeze mode shows these frames directly and
+/// only composes the region the user selects, after the overlay closes.
+pub fn capture_all_monitors_physical(monitors: &[MonitorInfo]) -> Result<Vec<CapturedFrame>> {
+    let names = validated_monitor_names(monitors)?;
+    capture_frames(&names, collect_physical_frames)
+}
+
+/// Discover Wayland outputs now and request their frames when the closure is called.
+pub(crate) fn prepare_physical_capture()
+-> Result<impl FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>> {
+    let initialized = init_wayland()?;
+    Ok(move |monitors: &[MonitorInfo]| {
+        let names = validated_monitor_names(monitors)?;
+        let (_, state) = &initialized;
+        if names.iter().any(|name| {
+            !state
+                .outputs
+                .iter()
+                .any(|o| o.name.as_deref() == Some(*name))
+        }) {
+            // IPC may have discovered a newly connected output after the
+            // concurrent Wayland discovery finished.
+            return capture_frames(&names, collect_physical_frames);
+        }
+        capture_initialized_frames(initialized, &names, collect_physical_frames)
     })
 }
 
-/// Crop an RGBA image buffer to an optional region and save to `dst`.
-/// If `region` is `None`, saves the full image as-is.
-/// Region bounds are clamped to image dimensions.
-pub fn crop_and_save(
-    img: image::ImageBuffer<image::Rgba<u8>, Vec<u8>>,
+fn validated_monitor_names(monitors: &[MonitorInfo]) -> Result<Vec<&str>> {
+    logical_bounds(monitors)?;
+    Ok(monitors.iter().map(|m| m.name.as_str()).collect())
+}
+
+fn collect_physical_frames(frames: &[FrameInfo]) -> Result<Vec<CapturedFrame>> {
+    frames
+        .iter()
+        .map(|frame| {
+            Ok(CapturedFrame {
+                width: frame.width,
+                height: frame.height,
+                pixels: frame_rgba(frame)?,
+            })
+        })
+        .collect()
+}
+
+/// Compose the full logical-space image directly from captured shared memory.
+///
+/// Used by non-freeze `all`/`crop` captures. Unlike freeze mode these commands
+/// only need the composite, so no physical-resolution copy is materialised.
+fn compose_from_frames(frames: &[FrameInfo], monitors: &[MonitorInfo]) -> Result<RgbaImage> {
+    let (min_x, min_y, total_w, total_h) = logical_bounds(monitors)?;
+    let mut output = composite_buffer(total_w, total_h)?;
+
+    // capture_frames returns one frame for each requested name, in request order.
+    for (mon, fi) in monitors.iter().zip(frames) {
+        if fi.width == 0 || fi.height == 0 {
+            return Err(AppError::Screencopy(format!(
+                "Monitor '{}' has an empty capture frame",
+                mon.name
+            )));
+        }
+
+        let mmap = fi
+            .mmap
+            .as_ref()
+            .ok_or_else(|| AppError::Screencopy("buffer missing".to_string()))?;
+        let format = fi
+            .format
+            .ok_or_else(|| AppError::Screencopy("format not set".to_string()))?;
+        let pixel_size = wl_shared::bytes_per_pixel(format);
+        if pixel_size == 0 {
+            return Err(AppError::Screencopy(format!(
+                "unsupported format for monitor '{}'",
+                fi.name
+            )));
+        }
+
+        let log_w = mon.rect.w as usize;
+        let log_h = mon.rect.h as usize;
+        let phys_xs: Vec<usize> = (0..log_w)
+            .map(|lx| {
+                ((lx as u64 * fi.width as u64 / log_w as u64) as usize)
+                    .min(fi.width.saturating_sub(1) as usize)
+            })
+            .collect();
+
+        let mut row = Vec::new();
+        for ly in 0..log_h {
+            let py = ((ly as u64 * fi.height as u64 / log_h as u64) as usize)
+                .min(fi.height.saturating_sub(1) as usize);
+            let row_offset = py * fi.stride as usize;
+            let row_bytes = fi.width as usize * pixel_size;
+            let src = mmap
+                .get(row_offset..row_offset + row_bytes)
+                .ok_or_else(|| {
+                    AppError::Screencopy(format!(
+                        "buffer too small for monitor '{}' row {py}",
+                        fi.name
+                    ))
+                })?;
+
+            wl_shared::rgba_row(src, fi.width, format, &mut row)?;
+
+            let dst_row = ((mon.rect.y - min_y) as usize + ly) * total_w as usize * 4;
+            let dst_col = (mon.rect.x - min_x) as usize;
+            for (lx, &px) in phys_xs.iter().enumerate() {
+                let dst = dst_row + (dst_col + lx) * 4;
+                let src = px * 4;
+                output[dst..dst + 4].copy_from_slice(&row[src..src + 4]);
+            }
+        }
+    }
+
+    RgbaImage::from_raw(total_w, total_h, output)
+        .ok_or_else(|| AppError::Screencopy("failed to build logical composite".to_string()))
+}
+
+/// Capture all monitors and composite them into a single image in **logical pixel space**.
+///
+/// The output dimensions and pixel coordinates match what compositor IPC and slurp report,
+/// so crop coordinates can be applied directly without coordinate conversion.
+/// HiDPI monitors are downsampled to their logical size during compositing.
+pub fn capture_all_monitors(monitors: &[MonitorInfo]) -> Result<RgbaImage> {
+    let names: Vec<&str> = monitors.iter().map(|m| m.name.as_str()).collect();
+    if names.is_empty() {
+        return Err(AppError::Wayland(
+            "No monitors provided to capture".to_string(),
+        ));
+    }
+
+    capture_frames(&names, |frames| compose_from_frames(frames, monitors))
+}
+
+/// Compose an optional region of the logical-space image from physical frames.
+///
+/// `frames` must be in the same order as `monitors`. Scanning proceeds monitor by
+/// monitor, so only the requested pixels are converted and no full-screen
+/// composite is allocated. Overlapping monitors behave like the previous
+/// full-composite implementation: later monitors overwrite earlier ones, and
+/// uncovered gaps stay transparent black.
+pub fn compose_region(
+    monitors: &[MonitorInfo],
+    frames: &[FrameRef<'_>],
     region: Option<ScreenRect>,
-    dst: &std::path::Path,
-) -> Result<()> {
-    let cropped = match region {
-        None => image::DynamicImage::ImageRgba8(img),
+) -> Result<RgbaImage> {
+    if frames.len() != monitors.len() {
+        return Err(AppError::Other(format!(
+            "capture frame count ({}) does not match monitor count ({})",
+            frames.len(),
+            monitors.len()
+        )));
+    }
+
+    let (min_x, min_y, total_w, total_h) = logical_bounds(monitors)?;
+
+    let (x, y, width, height) = match region {
+        None => (0, 0, total_w, total_h),
         Some(r) => {
             let x = r.x.max(0) as u32;
             let y = r.y.max(0) as u32;
-            let w = (r.w as u32).min(img.width().saturating_sub(x));
-            let h = (r.h as u32).min(img.height().saturating_sub(y));
-            image::DynamicImage::ImageRgba8(image::imageops::crop_imm(&img, x, y, w, h).to_image())
+            let width = (r.w.max(0) as u32).min(total_w.saturating_sub(x));
+            let height = (r.h.max(0) as u32).min(total_h.saturating_sub(y));
+            (x, y, width, height)
         }
     };
-    cropped
-        .save(dst)
-        .map_err(crate::domain::error::AppError::from)
+
+    if width == 0 || height == 0 {
+        return Err(AppError::Other(
+            "selected region is empty or outside the captured monitors".to_string(),
+        ));
+    }
+
+    let region_x = min_x + x as i32;
+    let region_y = min_y + y as i32;
+    let region_right = region_x + width as i32;
+    let region_bottom = region_y + height as i32;
+    let mut output = composite_buffer(width, height)?;
+
+    for (monitor, frame) in monitors.iter().zip(frames) {
+        if frame.width == 0 || frame.height == 0 {
+            return Err(AppError::Screencopy(format!(
+                "Monitor '{}' has an empty capture frame",
+                monitor.name
+            )));
+        }
+
+        let expected = rgba_len(frame.width, frame.height)?;
+        if frame.pixels.len() < expected {
+            return Err(AppError::Screencopy(format!(
+                "Monitor '{}' capture buffer is too small ({} < {expected})",
+                monitor.name,
+                frame.pixels.len()
+            )));
+        }
+
+        // Intersect the monitor with the requested region in image space.
+        let x_start = monitor.rect.x.max(region_x);
+        let y_start = monitor.rect.y.max(region_y);
+        let x_end = (monitor.rect.x + monitor.rect.w).min(region_right);
+        let y_end = (monitor.rect.y + monitor.rect.h).min(region_bottom);
+        if x_start >= x_end || y_start >= y_end {
+            continue;
+        }
+
+        let log_w = monitor.rect.w as usize;
+        let log_h = monitor.rect.h as usize;
+        let phys_xs: Vec<usize> = (x_start..x_end)
+            .map(|gx| {
+                let lx = (gx - monitor.rect.x) as usize;
+                ((lx as u64 * frame.width as u64 / log_w as u64) as usize)
+                    .min(frame.width as usize - 1)
+            })
+            .collect();
+
+        for gy in y_start..y_end {
+            let ly = (gy - monitor.rect.y) as usize;
+            let py = ((ly as u64 * frame.height as u64 / log_h as u64) as usize)
+                .min(frame.height as usize - 1);
+            let src_row = py * frame.width as usize * 4;
+            let dst_row = (gy - region_y) as usize * width as usize * 4;
+
+            let dst_start = dst_row + (x_start - region_x) as usize * 4;
+            for (x, &px) in phys_xs.iter().enumerate() {
+                let src = src_row + px * 4;
+                let dst = dst_start + x * 4;
+                output[dst..dst + 4].copy_from_slice(&frame.pixels[src..src + 4]);
+            }
+        }
+    }
+
+    RgbaImage::from_raw(width, height, output)
+        .ok_or_else(|| AppError::Screencopy("failed to compose selected region".to_string()))
+}
+
+/// Compose the requested region from physical frames and save it to `dst`.
+///
+/// The frames are the same buffers used by the freeze overlay, so the saved
+/// image always matches the frozen frame the user selected.
+pub fn save_composed_region(
+    monitors: &[MonitorInfo],
+    frames: &[FrameRef<'_>],
+    region: Option<ScreenRect>,
+    dst: &std::path::Path,
+) -> Result<()> {
+    let image = compose_region(monitors, frames, region)?;
+    image.save(dst).map_err(AppError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::WorkspaceId;
+
+    fn monitor(name: &str, x: i32, y: i32, w: i32, h: i32) -> MonitorInfo {
+        MonitorInfo {
+            rect: ScreenRect { x, y, w, h },
+            name: name.to_string(),
+            focused: false,
+            active_workspace: WorkspaceId::Legacy { id: 1 },
+        }
+    }
+
+    fn solid(width: u32, height: u32, color: [u8; 4]) -> Vec<u8> {
+        color.repeat(width as usize * height as usize)
+    }
+
+    fn frame(width: u32, height: u32, pixels: &[u8]) -> FrameRef<'_> {
+        FrameRef {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    fn pixel(image: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        image.get_pixel(x, y).0
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn compose_handles_negative_origins_and_hidpi() {
+        let monitors = vec![
+            monitor("LEFT", -100, 0, 100, 100),
+            monitor("RIGHT", 0, 0, 100, 100),
+        ];
+        let left = solid(100, 100, RED);
+        let right = solid(200, 200, BLUE);
+        let frames = [frame(100, 100, &left), frame(200, 200, &right)];
+
+        let image = compose_region(&monitors, &frames, None).unwrap();
+
+        assert_eq!(image.dimensions(), (200, 100));
+        assert_eq!(pixel(&image, 0, 0), RED);
+        assert_eq!(pixel(&image, 99, 50), RED);
+        assert_eq!(pixel(&image, 100, 0), BLUE);
+        assert_eq!(pixel(&image, 199, 99), BLUE);
+    }
+
+    #[test]
+    fn compose_region_can_span_multiple_monitors() {
+        let monitors = vec![
+            monitor("LEFT", -100, 0, 100, 100),
+            monitor("RIGHT", 0, 0, 100, 100),
+        ];
+        let left = solid(100, 100, RED);
+        let right = solid(100, 100, BLUE);
+        let frames = [frame(100, 100, &left), frame(100, 100, &right)];
+
+        let region = ScreenRect {
+            x: 50,
+            y: 0,
+            w: 100,
+            h: 10,
+        };
+        let image = compose_region(&monitors, &frames, Some(region)).unwrap();
+
+        assert_eq!(image.dimensions(), (100, 10));
+        assert_eq!(pixel(&image, 0, 0), RED);
+        assert_eq!(pixel(&image, 49, 0), RED);
+        assert_eq!(pixel(&image, 50, 0), BLUE);
+        assert_eq!(pixel(&image, 99, 9), BLUE);
+    }
+
+    #[test]
+    fn compose_region_scales_logical_coordinates_to_physical_pixels() {
+        let monitors = vec![monitor("HIDPI", 0, 0, 4, 2)];
+        let mut pixels = Vec::with_capacity(8 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..8u8 {
+                pixels.extend_from_slice(&[x, y, 0, 255]);
+            }
+        }
+        let frames = [frame(8, 4, &pixels)];
+
+        let image = compose_region(&monitors, &frames, None).unwrap();
+
+        assert_eq!(image.dimensions(), (4, 2));
+        for ly in 0..2 {
+            for lx in 0..4 {
+                assert_eq!(
+                    pixel(&image, lx, ly),
+                    [(lx * 2) as u8, (ly * 2) as u8, 0, 255],
+                    "logical pixel ({lx},{ly})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compose_region_clamps_and_rejects_invalid_requests() {
+        let monitors = vec![monitor("MAIN", 0, 0, 10, 10)];
+        let pixels = solid(10, 10, RED);
+        let frames = [frame(10, 10, &pixels)];
+
+        let clamped = compose_region(
+            &monitors,
+            &frames,
+            Some(ScreenRect {
+                x: -5,
+                y: 0,
+                w: 20,
+                h: 5,
+            }),
+        )
+        .unwrap();
+        assert_eq!(clamped.dimensions(), (10, 5));
+
+        assert!(
+            compose_region(
+                &monitors,
+                &frames,
+                Some(ScreenRect {
+                    x: 20,
+                    y: 0,
+                    w: 5,
+                    h: 5,
+                }),
+            )
+            .is_err()
+        );
+        assert!(compose_region(&monitors, &[], None).is_err());
+    }
+
+    #[test]
+    fn compose_region_keeps_uncovered_gaps_transparent() {
+        let monitors = vec![
+            monitor("LEFT", 0, 0, 10, 10),
+            monitor("RIGHT", 20, 0, 10, 10),
+        ];
+        let left = solid(10, 10, RED);
+        let right = solid(10, 10, BLUE);
+        let frames = [frame(10, 10, &left), frame(10, 10, &right)];
+
+        let image = compose_region(&monitors, &frames, None).unwrap();
+
+        assert_eq!(image.dimensions(), (30, 10));
+        assert_eq!(pixel(&image, 5, 5), RED);
+        assert_eq!(pixel(&image, 15, 5), [0, 0, 0, 0]);
+        assert_eq!(pixel(&image, 25, 5), BLUE);
+    }
 }
