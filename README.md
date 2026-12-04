@@ -11,11 +11,14 @@ that detection.
 
 ## Roadmap
 
-- [ ] For v1.0.0, add a `window <address>` subcommand to capture a specific window by its address (e.g., `hyprcrop window 0x123456`).
+- [x] Remove the `portal` subcommand.
+- [x] Add an optional address to `window` for capturing a specific visible window.
+
+HyprCrop's first stable release is planned for v1.0.0.
 
 ## Features
 
-- **Immediate capture** — crop region, active window, focused monitor, or all monitors
+- **Immediate capture** — crop region, focused or addressed window, focused monitor, or all monitors
 - **Freeze mode** — freeze the screen and interactively select what to capture via an overlay UI (similar to Windows Win+Shift+S Clipping Tool)
 - Automatic clipboard copy via `wl-copy`
 - Desktop notification on success/failure
@@ -73,7 +76,7 @@ hyprcrop [--config <FILE>] <SUBCOMMAND>
 | Subcommand        | Description                                                                          |
 | :---------------- | :----------------------------------------------------------------------------------- |
 | `crop`            | Select a region with slurp and capture it                                            |
-| `window`          | Capture the active window (geometry via compositor IPC)                              |
+| `window [ADDRESS]` | Capture a window by address, or capture the focused window if omitted                 |
 | `monitor`         | Capture the focused monitor                                                          |
 | `all`             | Capture all monitors                                                                 |
 | `freeze`          | Freeze screen and select interactively                                               |
@@ -89,6 +92,27 @@ Works with every subcommand, including `generate-config`.
 ```sh
 hyprcrop --config ~/.config/hyprcrop/work.toml freeze
 ```
+
+### Window capture
+
+Run `hyprcrop window` to capture the focused window. Pass an address to
+capture a specific visible window without focusing it first. Hidden or
+unknown windows return an error.
+
+```sh
+# Hyprland: use the 0x-prefixed address from `hyprctl -j clients`.
+hyprcrop window 0x123456
+
+# MangoWM: use the decimal client ID from the `get all-clients` IPC response.
+hyprcrop window 123456
+```
+
+By default, window capture uses Wayland screencopy, so overlapping windows
+can appear in the screenshot. In this mode, the `window` subcommand crops the
+image from the monitor containing the top-left corner of the capture
+rectangle. On Hyprland, set `window_use_toplevel_export = true` to try
+capturing the window surface directly. If export fails, HyprCrop uses
+screencopy.
 
 ### Freeze mode
 
@@ -138,18 +162,14 @@ bind=CTRL+SHIFT,Print,spawn,hyprcrop window
 bind=CTRL+SUPER,Print,spawn,hyprcrop freeze
 ```
 
-Mango support uses Mango's JSON IPC for monitor and window geometry. Direct
-Hyprland toplevel export is not available on MangoWM; window capture falls
-back to Wayland screencopy cropping.
-
 ### Compositor support
 
 | Feature | Hyprland | MangoWM |
 | :------ | :------: | :------: |
 | crop / monitor / all | ✅ | ✅ |
-| active window | ✅ | ✅ |
+| focused or addressed window | ✅ | ✅ |
 | freeze selection | ✅ | ✅* |
-| direct window capture | Hyprland export | screencopy fallback |
+| window capture method | Screencopy or optional toplevel export | Screencopy |
 
 \* MangoWM does not currently expose layer-shell geometry or complete fstack
 ordering through IPC. Freeze Mode uses visible clients and the focused-client
@@ -201,9 +221,8 @@ toolbar_position = "top"
 # Default: false
 capture_window_border = false
 
-# When `true`, freeze-mode window capture and `hyprcrop window` capture
-# use `hyprland-toplevel-export-v1` to directly capture
-# the window surface instead of cropping from the frozen monitor image.
+# On Hyprland, try to capture the window surface directly via
+# `hyprland-toplevel-export-v1` in freeze mode and `hyprcrop window`.
 # `capture_window_border` has no effect when toplevel export succeeds.
 # Default: false
 window_use_toplevel_export = false

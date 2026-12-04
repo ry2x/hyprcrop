@@ -26,8 +26,11 @@ struct Cli {
 enum Commands {
     /// Select a region with slurp and capture it
     Crop,
-    /// Capture the active window (geometry via compositor IPC)
-    Window,
+    /// Capture the active window or a visible window by its address
+    Window {
+        /// Hyprland hexadecimal address (0x...) or MangoWM decimal client ID
+        address: Option<String>,
+    },
     /// Capture the focused monitor
     Monitor,
     /// Capture all monitors
@@ -49,7 +52,12 @@ fn run(cli: &Cli, cfg: &Config) -> Result<()> {
 
     match cli.command {
         Commands::Crop => finish(capture::capture_crop(cfg)?, cfg)?,
-        Commands::Window => finish(capture::capture_window(cfg)?, cfg)?,
+        Commands::Window { ref address } => {
+            finish(
+                capture::capture_window_selection(cfg, address.as_deref())?,
+                cfg,
+            )?;
+        }
         Commands::Monitor => finish(capture::capture_monitor(cfg)?, cfg)?,
         Commands::All => finish(capture::capture_all(cfg)?, cfg)?,
         Commands::Freeze => {
@@ -132,5 +140,22 @@ fn main() {
         eprintln!("error: {}", e);
         notify::notify_error(&e.to_string(), &cfg.notifications);
         std::process::exit(e.exit_code());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_accepts_an_optional_address() {
+        let cli = Cli::try_parse_from(["hyprcrop", "window"]).unwrap();
+        assert!(matches!(cli.command, Commands::Window { address: None }));
+
+        let cli = Cli::try_parse_from(["hyprcrop", "window", "0x123456"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Window { address: Some(address) } if address == "0x123456"
+        ));
     }
 }

@@ -8,6 +8,7 @@ use crate::domain::error::{AppError, Result};
 use crate::domain::geometry::{
     clamp_crop, logical_to_physical, monitor_origin, parse_slurp_geometry,
 };
+use crate::domain::types::WindowInfo;
 use crate::platform::capture::{screencopy, toplevel_export};
 use crate::platform::system::cmd::CMD_SLURP;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
@@ -87,19 +88,70 @@ pub fn capture_crop(cfg: &Config) -> Result<PathBuf> {
 }
 
 pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
-    let backend = compositor::detect()?;
-    let active = backend.active_window()?;
+    capture_window_selection(cfg, None)
+}
 
-    let monitors = backend.monitors()?;
+fn find_addressed_window(
+    windows: Vec<WindowInfo>,
+    kind: CompositorKind,
+    address: &str,
+) -> Result<WindowInfo> {
+    let (parsed, expected) = match kind {
+        CompositorKind::Hyprland => (
+            address
+                .strip_prefix("0x")
+                .or_else(|| address.strip_prefix("0X"))
+                .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok()),
+            "a 0x-prefixed hexadecimal Hyprland window address",
+        ),
+        CompositorKind::Mango => (
+            address
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then(|| address.parse::<u64>().ok())
+                .flatten(),
+            "a decimal MangoWM client ID",
+        ),
+    };
+    let id = parsed
+        .filter(|id| *id != 0)
+        .ok_or_else(|| AppError::InvalidWindowAddress {
+            address: address.to_owned(),
+            expected,
+        })?;
+
+    windows
+        .into_iter()
+        .find(|window| window.address == id)
+        .ok_or_else(|| AppError::WindowNotVisible(address.to_owned()))
+}
+
+pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<PathBuf> {
+    let backend = compositor::detect()?;
+    let (target, monitors) = if let Some(address) = address {
+        let monitors = backend.monitors()?;
+        let windows = backend.window_snapshot()?.visible_windows(&monitors);
+        let target = find_addressed_window(windows, backend.kind(), address)?;
+        (target, monitors)
+    } else {
+        (backend.active_window()?, backend.monitors()?)
+    };
 
     if cfg.window_use_toplevel_export && backend.kind() == CompositorKind::Hyprland {
-        // Try toplevel_export first — captures the window buffer directly from the
-        // compositor, so overlapping windows are NOT included in the result.
-        let windows = backend.window_snapshot()?.visible_windows(&monitors);
+        // The export protocol needs the title and class, which the visible
+        // window snapshot provides. The active-window query only supplies geometry.
+        let windows;
+        let export_window = if address.is_some() {
+            Some(&target)
+        } else {
+            windows = backend.window_snapshot()?.visible_windows(&monitors);
+            target.find_matching_window(&windows)
+        };
 
-        if let Some(win) = active.find_matching_window(&windows) {
+        if let Some(window) = export_window {
             let path = cfg.output_path();
-            match toplevel_export::capture_toplevel_to_path(win, &path) {
+            match toplevel_export::capture_toplevel_to_path(window, &path) {
                 Ok(()) => return Ok(path),
                 Err(e) => {
                     eprintln!(
@@ -118,7 +170,7 @@ pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
         0
     };
 
-    let win_rect = active.rect.expand(border_size);
+    let win_rect = target.rect.expand(border_size);
 
     let win_x = win_rect.x;
     let win_y = win_rect.y;
@@ -135,7 +187,7 @@ pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
                 && win_x < m.rect.x + m.rect.w
                 && win_y < m.rect.y + m.rect.h
         })
-        .ok_or_else(|| AppError::Other("Could not find monitor for active window".to_string()))?;
+        .ok_or_else(|| AppError::Other("Could not find monitor for window".to_string()))?;
 
     let mon_img = screencopy::capture_monitor(&mon.name)?;
 
@@ -193,4 +245,105 @@ pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
     let path = cfg.output_path();
     img.save(&path).map_err(AppError::from)?;
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::types::{MonitorInfo, ScreenRect, WorkspaceId};
+    use crate::platform::system::hyprland::HyprClient;
+
+    fn visible_hyprland_windows() -> Vec<WindowInfo> {
+        let client = |address: &str, workspace: i64, focus_history_id: i64| HyprClient {
+            hidden: false,
+            workspace: WorkspaceId::Legacy { id: workspace },
+            at: [10, 10],
+            size: [100, 100],
+            title: address.to_owned(),
+            class: "terminal".to_owned(),
+            floating: true,
+            pinned: false,
+            focus_history_id,
+            address: address.to_owned(),
+        };
+        let clients = vec![
+            client("0x12", 1, 0),
+            client("0x2a", 1, 1),
+            client("0x34", 2, 2),
+            client("", 1, 3),
+            HyprClient {
+                hidden: true,
+                ..client("0x56", 1, 4)
+            },
+        ];
+        let monitors = [MonitorInfo {
+            rect: ScreenRect {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            name: "DP-1".to_owned(),
+            focused: true,
+            active_workspace: WorkspaceId::Legacy { id: 1 },
+            special_workspace: None,
+        }];
+        compositor::WindowSnapshot::Hyprland(clients).visible_windows(&monitors)
+    }
+
+    #[test]
+    fn finds_exact_hyprland_address_even_when_windows_share_geometry() {
+        let target = find_addressed_window(
+            visible_hyprland_windows(),
+            CompositorKind::Hyprland,
+            "0X002A",
+        )
+        .unwrap();
+        assert_eq!(target.title, "0x2a");
+        assert_eq!(target.focus_history_id, Some(1));
+    }
+
+    #[test]
+    fn rejects_hidden_or_unknown_addresses() {
+        for address in ["0x34", "0x56", "0x99"] {
+            let result = find_addressed_window(
+                visible_hyprland_windows(),
+                CompositorKind::Hyprland,
+                address,
+            );
+            assert!(matches!(result, Err(AppError::WindowNotVisible(_))));
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_hyprland_addresses() {
+        for address in [
+            "",
+            "0x",
+            "0x0",
+            "0x-12",
+            "0x+12",
+            "0xzz",
+            "0x10000000000000000",
+            "12",
+        ] {
+            let result = find_addressed_window(
+                visible_hyprland_windows(),
+                CompositorKind::Hyprland,
+                address,
+            );
+            assert!(matches!(result, Err(AppError::InvalidWindowAddress { .. })));
+        }
+    }
+
+    #[test]
+    fn finds_mango_client_by_decimal_id() {
+        let windows = visible_hyprland_windows();
+        let target = find_addressed_window(windows.clone(), CompositorKind::Mango, "42").unwrap();
+        assert_eq!(target.address, 42);
+        assert!(matches!(
+            find_addressed_window(windows, CompositorKind::Mango, "0x2a"),
+            Err(AppError::InvalidWindowAddress { .. })
+        ));
+    }
 }

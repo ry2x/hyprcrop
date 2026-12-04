@@ -56,6 +56,15 @@ pub enum AppError {
     #[error("No focused monitor found")]
     NoFocusedMonitor,
 
+    #[error("Invalid window address '{address}': expected {expected}")]
+    InvalidWindowAddress {
+        address: String,
+        expected: &'static str,
+    },
+
+    #[error("No visible window found with address '{0}'")]
+    WindowNotVisible(String),
+
     #[error("Image processing error: {0}")]
     Image(#[from] image::ImageError),
 
