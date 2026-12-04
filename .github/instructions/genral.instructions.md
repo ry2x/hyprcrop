@@ -15,7 +15,6 @@
 - `wl-clipboard` — クリップボード連携（`wl-copy` 等）
 - `hyprctl` — ウィンドウ・モニター情報の取得
 - `libnotify`（`notify-send`）— 通知の送信
-- `ashpd`（Rust crate）— xdg-desktop-portal 経由の撮影（必要時）
 - Wayland screencopy: `zwlr_screencopy_manager_v1` プロトコル — 外部ツール不要でネイティブキャプチャ（wlroots系コンポジター対応）
 - UI ライブラリ例: `iced_layershell` 等（Wayland の layer-shell 対応、フリーズモードの選択UI用）
 
@@ -26,7 +25,7 @@
 #### 即時撮影モード（Immediate）
 
 - `window` — 現在アクティブなウィンドウを撮影
-    - 設定（TOML）により `xdg-desktop-portal`（portal）を使うか、`hyprctl` で座標を取得して Wayland screencopy で撮影するかを切り替え可能
+    - 通常は Wayland screencopy の画像から切り出す。Hyprland では設定でウィンドウの直接撮影も選択できる
 - `monitor` — 現在のモニターを即撮影
 - `all` — 全モニターを連結して撮影
 - `crop` — `slurp` で選択した範囲を撮影
@@ -40,7 +39,7 @@ Windows の Win+Shift+S に相当する高度な対話型モード。
     2. 保存した画像を全画面にオーバーレイ表示（フリーズ状態）する
     3. 画面上部にモダンなツールバー（選択ボタン）を表示する
     4. オプション: `crop`（デフォルト）, `window`, `monitor`, `all`
-    5. `window` 等を選択した場合は `hyprctl` の情報を元にウィンドウ位置を割り出し、クリックまたは領域確定でその部分を切り出す（Portalは使用しない）
+    5. `window` 等を選択した場合はコンポジターの情報を元にウィンドウ位置を割り出し、クリックまたは領域確定でその部分を切り出す
     6. 選択座標に基づき、一時画像から最終的な切り出し（Crop）を行う
 
 ### B. 設定（Configuration）
@@ -48,7 +47,7 @@ Windows の Win+Shift+S に相当する高度な対話型モード。
 - 形式: TOML（例: `~/.config/hyprsnap/config.toml`）
 - 主な設定項目:
     - `save_path`: 保存先ディレクトリ
-    - `window_capture_method`: `"portal"` または `"geometry"`（`hyprctl` 経由）
+    - `window_use_toplevel_export`: Hyprland でウィンドウを直接撮影するかどうか（既定値は `false`）
 
 ### C. 後処理
 
@@ -67,12 +66,10 @@ Windows の Win+Shift+S に相当する高度な対話型モード。
 - `iced_layershell` 等を用いて Hyprland の layer-shell 上に透過／オーバーレイ UI を構築
 - 選択ボタンは角丸、ホバーエフェクト等を含むモダンな外観を目指す
 
-### 透過ウィンドウ対策（Portal vs Geometry）
+### ウィンドウの撮影方式
 
-- 設定ファイルの `window_capture_method` を読み取り、ロジックを分岐
-- `geometry` モード時の例:
-    - `hyprctl -j activewindow` から `at`（座標）と `size` を取得
-    - 取得した座標を元に `zwlr_screencopy_manager_v1` 経由でモニターをキャプチャし、ウィンドウ領域を切り出す
+- Hyprland で `window_use_toplevel_export` が有効なら、`hyprland-toplevel-export-v1` でウィンドウを直接撮影する
+- 通常時および直接撮影に失敗した場合は、コンポジターから取得した座標を使って screencopy の画像からウィンドウ領域を切り出す。MangoWM もこの方式を使う
 
 ## 4. コードスタイル
 

@@ -185,10 +185,6 @@ pub fn capture_monitor(cfg: &Config) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn capture_portal(cfg: &Config) -> Result<PathBuf> {
-    crate::platform::capture::portal::capture(cfg)
-}
-
 pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
     let backend = compositor::detect()?;
     let monitors = backend.monitors()?;

@@ -23,10 +23,7 @@ jobs:
             - name: Install dependencies
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y libwayland-dev libpipewire-0.3-dev libdbus-1-dev pkg-config clang libclang-dev llvm-dev
-
-            - name: Set libclang path
-              run: echo "LIBCLANG_PATH=$(llvm-config --libdir)" >> $GITHUB_ENV
+                  sudo apt-get install -y libwayland-dev pkg-config
 
             - name: Build release
               env:
