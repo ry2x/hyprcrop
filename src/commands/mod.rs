@@ -9,7 +9,7 @@
 //! | Subcommand | Behavior |
 //! |---|---|
 //! | `crop` | Captures a region selected interactively via `slurp` |
-//! | `window` | Captures the active window using screencopy or Hyprland toplevel export |
+//! | `window [ADDRESS]` | Captures the active window or a visible window at the given address |
 //! | `monitor` | Captures the focused monitor |
 //! | `all` | Captures all monitors and stitches them into one image |
 
