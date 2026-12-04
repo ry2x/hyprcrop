@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use image::ImageBuffer;
+use image::RgbaImage;
 use memmap2::MmapMut;
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
@@ -318,6 +318,15 @@ fn attach_and_copy_buffer(
 /// - `AppError::Wayland` — required protocol not available, compositor rejected capture, timeout
 /// - `AppError::Image` — failed to save the output image
 pub fn capture_toplevel_to_path(window: &WindowInfo, out_path: &Path) -> Result<()> {
+    let img = capture_toplevel(window)?;
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AppError::FileSystem(parent.to_path_buf(), e))?;
+    }
+    img.save(out_path).map_err(AppError::from)
+}
+
+pub(crate) fn capture_toplevel(window: &WindowInfo) -> Result<RgbaImage> {
     let conn = Connection::connect_to_env()
         .map_err(|_| AppError::Wayland("Failed to connect to Wayland".to_string()))?;
     let display = conn.display();
@@ -443,7 +452,7 @@ pub fn capture_toplevel_to_path(window: &WindowInfo, out_path: &Path) -> Result<
         .format
         .ok_or_else(|| AppError::Wayland("format not set after successful capture".to_string()))?;
 
-    let mut img: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::new(fi.width, fi.height);
+    let mut img = RgbaImage::new(fi.width, fi.height);
     let stride = fi.stride as usize;
     let pixel_size = wl_shared::bytes_per_pixel(format);
     for y in 0..fi.height {
@@ -458,11 +467,5 @@ pub fn capture_toplevel_to_path(window: &WindowInfo, out_path: &Path) -> Result<
         image::imageops::flip_vertical_in_place(&mut img);
     }
 
-    if let Some(parent) = out_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| AppError::FileSystem(parent.to_path_buf(), e))?;
-    }
-    img.save(out_path).map_err(AppError::from)?;
-
-    Ok(())
+    Ok(img)
 }

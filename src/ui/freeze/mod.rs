@@ -34,6 +34,7 @@ use crate::domain::config::Config;
 use crate::domain::constants::FREEZE_LAYER_NAMESPACE;
 use crate::domain::error::{AppError, Result};
 use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
+use crate::platform::capture::output::save_png;
 use crate::platform::capture::screencopy::{self, CapturedFrame};
 use crate::platform::capture::toplevel_export;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
@@ -295,60 +296,48 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
     let frames: Vec<screencopy::FrameRef<'_>> =
         saved_images.iter().map(frame_ref).collect::<Result<_>>()?;
 
-    match selected {
-        None => Err(AppError::UserCancelled),
-        Some(None) => {
-            // "All" mode: save the full frozen image.
-            screencopy::save_composed_region(&save_monitors, &frames, None, &out_path)?;
-            Ok(out_path)
-        }
+    let region = match selected {
+        None => return Err(AppError::UserCancelled),
+        Some(None) => None,
         Some(Some(FreezeSelection::Region(r))) => {
             // Translate global logical coordinates → image coordinates.
             // The image origin is (min_x, min_y) in global logical space.
-            let adjusted = ScreenRect {
+            Some(ScreenRect {
                 x: r.x - min_x,
                 y: r.y - min_y,
                 w: r.w,
                 h: r.h,
-            };
-            screencopy::save_composed_region(&save_monitors, &frames, Some(adjusted), &out_path)?;
-            Ok(out_path)
+            })
         }
         Some(Some(FreezeSelection::ToplevelWindow(window))) => {
-            let mut captured = false;
-
             if cfg.window_use_toplevel_export && backend.kind() == CompositorKind::Hyprland {
                 // Try toplevel-export first — captures the raw window buffer without
                 // overlapping windows.
-                if let Err(e) = toplevel_export::capture_toplevel_to_path(&window, &out_path) {
-                    eprintln!(
+                match toplevel_export::capture_toplevel(&window)
+                    .and_then(|img| save_png(&img, &out_path))
+                {
+                    Ok(saved) => return Ok(saved),
+                    Err(e) => eprintln!(
                         "[hyprcrop] toplevel export failed ({}), falling back to screencopy crop",
                         e
-                    );
-                } else {
-                    captured = true;
+                    ),
                 }
             }
 
-            if !captured {
-                // Fall back to cropping the frozen screenshot.
-                let adjusted = ScreenRect {
+            // Fall back to cropping the frozen screenshot.
+            Some(
+                ScreenRect {
                     x: window.rect.x - min_x,
                     y: window.rect.y - min_y,
                     w: window.rect.w,
                     h: window.rect.h,
                 }
-                .expand(border_style.border_size);
-                screencopy::save_composed_region(
-                    &save_monitors,
-                    &frames,
-                    Some(adjusted),
-                    &out_path,
-                )?;
-            }
-            Ok(out_path)
+                .expand(border_style.border_size),
+            )
         }
-    }
+    };
+    let image = screencopy::compose_region(&save_monitors, &frames, region)?;
+    save_png(&image, &out_path)
 }
 
 /// Borrow raw RGBA pixels from an iced image handle.
