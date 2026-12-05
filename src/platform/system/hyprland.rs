@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::domain::constants::FREEZE_LAYER_NAMESPACE;
@@ -10,6 +11,7 @@ use crate::domain::error::{AppError, Result};
 use crate::domain::types::{
     BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo, WorkspaceId,
 };
+use crate::platform::capture::screencopy;
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -18,10 +20,18 @@ pub struct HyprMonitor {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[serde(default = "default_monitor_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub transform: u8,
     pub name: String,
     pub focused: bool,
     pub active_workspace: WorkspaceId,
     pub special_workspace: Option<WorkspaceId>,
+}
+
+fn default_monitor_scale() -> f32 {
+    1.0
 }
 
 #[derive(Deserialize, Debug)]
@@ -320,6 +330,42 @@ pub fn get_monitors() -> Result<Vec<HyprMonitor>> {
     hyprland_ipc("monitors")
 }
 
+pub(crate) fn get_scene_monitors() -> Result<Vec<MonitorInfo>> {
+    let monitors = get_monitors()?;
+    static VERSION: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
+    let version = *VERSION.get_or_init(|| hyprland_ipc::<HyprVersion>("version").ok()?.release());
+    // Until 0.56.2, IPC rounded the reported scale to two decimal places.
+    // Even a reported integer can be rounded, so use the compositor's actual
+    // logical dimensions for every output on these releases.
+    let logical_sizes = if version.is_none_or(|v| v < (0, 56, 2)) {
+        screencopy::output_logical_sizes().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    Ok(parse_scene_monitors(monitors, version, &logical_sizes))
+}
+
+#[derive(Deserialize)]
+struct HyprVersion {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+}
+
+impl HyprVersion {
+    fn release(&self) -> Option<(u32, u32, u32)> {
+        [&self.version, &self.tag].into_iter().find_map(|version| {
+            let mut parts = version.trim_start_matches('v').split(['.', '-', '+']);
+            Some((
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+            ))
+        })
+    }
+}
+
 pub fn get_clients() -> Result<Vec<HyprClient>> {
     hyprland_ipc("clients")
 }
@@ -387,23 +433,53 @@ pub fn get_overlay_layers() -> Result<Vec<LayerSurface>> {
 }
 
 pub fn parse_monitors(monitors: Vec<HyprMonitor>) -> Vec<MonitorInfo> {
+    parse_scene_monitors(monitors, None, &HashMap::new())
+}
+
+pub(crate) fn parse_scene_monitors(
+    monitors: Vec<HyprMonitor>,
+    version: Option<(u32, u32, u32)>,
+    logical_sizes: &HashMap<String, (i32, i32)>,
+) -> Vec<MonitorInfo> {
+    // Starting with Hyprland 0.57, screencopy returns output-oriented pixels.
+    let frames_are_oriented = version.is_some_and(|v| v >= (0, 57, 0));
     monitors
         .into_iter()
-        .map(|m| MonitorInfo {
-            rect: ScreenRect {
-                x: m.x,
-                y: m.y,
-                w: m.width,
-                h: m.height,
-            },
-            name: m.name,
-            focused: m.focused,
-            active_workspace: m.active_workspace,
-            // Hyprland uses an empty address (or legacy ID 0) for a closed special workspace.
-            special_workspace: m.special_workspace.filter(|workspace| match workspace {
-                WorkspaceId::Address { address } => !address.is_empty(),
-                WorkspaceId::Legacy { id } => *id != 0,
-            }),
+        .map(|m| {
+            let (width, height) = if m.transform % 2 == 1 {
+                (m.height, m.width)
+            } else {
+                (m.width, m.height)
+            };
+            // Hyprland rounds transformed mode dimensions divided by its scale.
+            let scale = if m.scale.is_finite() && m.scale > 0.0 {
+                f64::from(m.scale)
+            } else {
+                1.0
+            };
+            let (w, h) = logical_sizes.get(&m.name).copied().unwrap_or_else(|| {
+                (
+                    (f64::from(width) / scale).round() as i32,
+                    (f64::from(height) / scale).round() as i32,
+                )
+            });
+            MonitorInfo {
+                rect: ScreenRect {
+                    x: m.x,
+                    y: m.y,
+                    w,
+                    h,
+                },
+                screencopy_transform: if frames_are_oriented { 0 } else { m.transform },
+                name: m.name,
+                focused: m.focused,
+                active_workspace: m.active_workspace,
+                // Hyprland uses an empty address (or legacy ID 0) for a closed special workspace.
+                special_workspace: m.special_workspace.filter(|workspace| match workspace {
+                    WorkspaceId::Address { address } => !address.is_empty(),
+                    WorkspaceId::Legacy { id } => *id != 0,
+                }),
+            }
         })
         .collect()
 }
@@ -516,6 +592,61 @@ mod tests {
         assert_eq!(parsed[0].rect.w, 1920);
         assert!(parsed[0].focused);
         assert_eq!(parsed[0].active_workspace, WorkspaceId::Legacy { id: 1 });
+    }
+
+    #[test]
+    fn monitor_geometry_uses_advertised_logical_size_for_rounded_ipc_scale() {
+        let monitors = || {
+            serde_json::from_str(r#"[
+            {"name":"DP-1","x":-1620,"y":40,"width":3840,"height":2160,"scale":1.33,"transform":1,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap()
+        };
+        let logical_sizes = HashMap::from([("DP-1".to_owned(), (1620, 2880))]);
+        assert_eq!(
+            parse_scene_monitors(monitors(), Some((0, 56, 1)), &logical_sizes)[0].rect,
+            ScreenRect {
+                x: -1620,
+                y: 40,
+                w: 1620,
+                h: 2880
+            },
+        );
+        assert_eq!(
+            parse_monitors(monitors())[0].rect,
+            ScreenRect {
+                x: -1620,
+                y: 40,
+                w: 1624,
+                h: 2887
+            },
+        );
+    }
+
+    #[test]
+    fn legacy_logical_size_overrides_a_scale_rounded_to_an_integer() {
+        let monitors = serde_json::from_str(r#"[
+            {"name":"DP-1","x":0,"y":0,"width":3840,"height":2160,"scale":2.00,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap();
+        let logical_sizes = HashMap::from([("DP-1".to_owned(), (1924, 1082))]);
+        let parsed = parse_scene_monitors(monitors, Some((0, 56, 1)), &logical_sizes);
+        assert_eq!(
+            parsed[0].rect,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                w: 1924,
+                h: 1082
+            }
+        );
+    }
+
+    #[test]
+    fn screencopy_orientation_uses_the_reported_release() {
+        let old: HyprVersion = serde_json::from_str(r#"{"tag":"v0.55.2"}"#).unwrap();
+        let new: HyprVersion =
+            serde_json::from_str(r#"{"version":"0.57.2","tag":"v0.56.2"}"#).unwrap();
+        assert_eq!(old.release(), Some((0, 55, 2)));
+        assert_eq!(new.release(), Some((0, 57, 2)));
     }
 
     #[test]

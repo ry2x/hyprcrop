@@ -64,7 +64,7 @@ impl CompositorBackend for Backend {
 
     fn monitors(self) -> Result<Vec<MonitorInfo>> {
         match self {
-            Self::Hyprland => Ok(hyprland::parse_monitors(hyprland::get_monitors()?)),
+            Self::Hyprland => hyprland::get_scene_monitors(),
             Self::Mango => mango::get_monitors(),
         }
     }

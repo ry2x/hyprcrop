@@ -499,6 +499,7 @@ mod tests {
 
     fn monitor(name: &str) -> MonitorInfo {
         MonitorInfo {
+            screencopy_transform: 0,
             rect: ScreenRect {
                 x: 0,
                 y: 0,
