@@ -313,10 +313,8 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
             if cfg.window_use_toplevel_export && backend.kind() == CompositorKind::Hyprland {
                 // Try toplevel-export first — captures the raw window buffer without
                 // overlapping windows.
-                match toplevel_export::capture_toplevel(&window)
-                    .and_then(|img| save_png(&img, &out_path))
-                {
-                    Ok(saved) => return Ok(saved),
+                match toplevel_export::capture_toplevel(&window) {
+                    Ok(img) => return save_png(&img, &out_path),
                     Err(e) => eprintln!(
                         "[hyprcrop] toplevel export failed ({}), falling back to screencopy crop",
                         e

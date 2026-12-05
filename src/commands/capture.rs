@@ -9,9 +9,11 @@ use crate::domain::geometry::{
     clamp_crop, logical_to_physical, monitor_origin, parse_slurp_geometry,
 };
 use crate::domain::types::WindowInfo;
-use crate::platform::capture::{output::save_png, screencopy, toplevel_export};
+use crate::platform::capture::{screencopy, toplevel_export};
 use crate::platform::system::cmd::CMD_SLURP;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
+
+use crate::platform::capture::output::save_png;
 
 fn slurp_region() -> Result<String> {
     let output = Command::new(CMD_SLURP)
@@ -149,8 +151,8 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
 
         if let Some(window) = export_window {
             let path = cfg.output_path();
-            match toplevel_export::capture_toplevel(window).and_then(|img| save_png(&img, &path)) {
-                Ok(saved) => return Ok(saved),
+            match toplevel_export::capture_toplevel(window) {
+                Ok(img) => return save_png(&img, &path),
                 Err(e) => {
                     eprintln!(
                         "[hyprcrop] toplevel export failed ({}), falling back to screencopy",
@@ -228,7 +230,8 @@ pub fn capture_monitor(cfg: &Config) -> Result<PathBuf> {
         .ok_or(AppError::NoFocusedMonitor)?;
 
     let img = screencopy::capture_monitor(&focused.name)?;
-    save_png(&img, &cfg.output_path())
+    let path = cfg.output_path();
+    save_png(&img, &path)
 }
 
 pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
