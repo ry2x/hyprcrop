@@ -13,6 +13,8 @@ use crate::platform::capture::{screencopy, toplevel_export};
 use crate::platform::system::cmd::CMD_SLURP;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
 
+use crate::platform::capture::output::save_png;
+
 fn slurp_region() -> Result<String> {
     let output = Command::new(CMD_SLURP)
         .stdout(Stdio::piped())
@@ -82,9 +84,7 @@ pub fn capture_crop(cfg: &Config) -> Result<PathBuf> {
     }
 
     let cropped = ::image::imageops::crop_imm(&full_img, x, y, w, h).to_image();
-    let path = cfg.output_path();
-    cropped.save(&path).map_err(AppError::from)?;
-    Ok(path)
+    save_png(&cropped, &cfg.output_path())
 }
 
 pub fn capture_window(cfg: &Config) -> Result<PathBuf> {
@@ -151,8 +151,8 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
 
         if let Some(window) = export_window {
             let path = cfg.output_path();
-            match toplevel_export::capture_toplevel_to_path(window, &path) {
-                Ok(()) => return Ok(path),
+            match toplevel_export::capture_toplevel(window) {
+                Ok(img) => return save_png(&img, &path),
                 Err(e) => {
                     eprintln!(
                         "[hyprcrop] toplevel export failed ({}), falling back to screencopy",
@@ -218,9 +218,7 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
     }
 
     let cropped = ::image::imageops::crop_imm(&mon_img, phys_x, phys_y, phys_w, phys_h).to_image();
-    let path = cfg.output_path();
-    cropped.save(&path).map_err(AppError::from)?;
-    Ok(path)
+    save_png(&cropped, &cfg.output_path())
 }
 
 pub fn capture_monitor(cfg: &Config) -> Result<PathBuf> {
@@ -233,8 +231,7 @@ pub fn capture_monitor(cfg: &Config) -> Result<PathBuf> {
 
     let img = screencopy::capture_monitor(&focused.name)?;
     let path = cfg.output_path();
-    img.save(&path).map_err(AppError::from)?;
-    Ok(path)
+    save_png(&img, &path)
 }
 
 pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
@@ -242,9 +239,7 @@ pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
     let monitors = backend.monitors()?;
     let img = screencopy::capture_all_monitors(&monitors)?;
 
-    let path = cfg.output_path();
-    img.save(&path).map_err(AppError::from)?;
-    Ok(path)
+    save_png(&img, &cfg.output_path())
 }
 
 #[cfg(test)]

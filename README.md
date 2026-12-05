@@ -83,6 +83,7 @@ hyprcrop [--config <FILE>] <SUBCOMMAND>
 | `generate-config` | Write a default config file                                                          |
 
 After capture, the screenshot is saved to disk and copied to the clipboard. A desktop notification is shown on success or failure.
+If the filename already exists, HyprCrop adds a numbered suffix such as `-1.png` or `-2.png` and prints the path it saved.
 
 ### Global flag
 
