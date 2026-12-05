@@ -1225,6 +1225,7 @@ mod tests {
             windows: Arc::new(Vec::new()),
             layers: Arc::new(Vec::new()),
             monitors: Arc::new(vec![MonitorInfo {
+                screencopy_transform: 0,
                 rect: ScreenRect {
                     x: 0,
                     y: 0,

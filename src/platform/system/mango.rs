@@ -151,6 +151,7 @@ pub fn get_monitors() -> Result<Vec<MonitorInfo>> {
         .monitors
         .into_iter()
         .map(|monitor| MonitorInfo {
+            screencopy_transform: 0,
             rect: ScreenRect {
                 x: monitor.x,
                 y: monitor.y,

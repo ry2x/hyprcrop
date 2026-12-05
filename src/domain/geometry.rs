@@ -94,6 +94,7 @@ mod tests {
         use crate::domain::types::{MonitorInfo, ScreenRect, WorkspaceId};
         let monitors = vec![
             MonitorInfo {
+                screencopy_transform: 0,
                 rect: ScreenRect {
                     x: -1920,
                     y: 0,
@@ -106,6 +107,7 @@ mod tests {
                 special_workspace: None,
             },
             MonitorInfo {
+                screencopy_transform: 0,
                 rect: ScreenRect {
                     x: 0,
                     y: 0,
