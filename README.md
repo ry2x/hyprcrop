@@ -1,160 +1,151 @@
 # HyprCrop
 
-[![MIT License](http://img.shields.io/badge/license-MIT-blue.svg?style=flat)](./LICENSE) [![Release](https://github.com/ry2x/hyprcrop/actions/workflows/release.yml/badge.svg)](https://github.com/ry2x/hyprcrop/actions/workflows/release.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-blue.svg?style=flat)](./LICENSE) [![Release](https://github.com/ry2x/hyprcrop/actions/workflows/release.yml/badge.svg)](https://github.com/ry2x/hyprcrop/releases)
 
-A fast, compositor-aware screenshot tool written in Rust.
-HyprCrop is not a wrapper of grim; it captures the screen directly via Wayland APIs!
+HyprCrop is a Wayland screenshot tool for Hyprland and MangoWM. Capture a
+region, a window, a monitor, or the entire desktop. Run `hyprcrop freeze` to
+freeze the desktop and choose what to capture from an overlay.
 
-Hyprland and MangoWM are supported. The compositor is detected automatically;
-set `HYPRCROP_COMPOSITOR=hyprland` or `HYPRCROP_COMPOSITOR=mango` to override
-that detection.
+![Freeze mode toolbar with region, window, monitor, all monitors, and cancel buttons](./bar.png)
 
-## Roadmap
-
-- [x] Remove the `portal` subcommand.
-- [x] Add an optional address to `window` for capturing a specific visible window.
-
-HyprCrop's first stable release is planned for v1.0.0.
-
-## Features
-
-- **Immediate capture** — crop region, focused or addressed window, focused monitor, or all monitors
-- **Freeze mode** — freeze the screen and interactively select what to capture via an overlay UI (similar to Windows Win+Shift+S Clipping Tool)
-- Automatic clipboard copy via `wl-copy`
-- Desktop notification on success/failure
-- Configurable save path, filename pattern, freeze toolbar glyphs (including size), toolbar position, per-button visibility, window border inclusion, and full UI color theming
-
-## Dependencies
-
-| Package                         | Note                                                    |
-| :------------------------------ | :------------------------------------------------------ |
-| **Hyprland**                    | Tested on `v0.5.3` and later; required for Hyprland IPC and direct window export. |
-| **MangoWM**                     | Requires Mango's IPC socket exposed through `MANGO_INSTANCE_SIGNATURE`.         |
-| **libnotify**                   | Required for desktop notifications.                     |
-| **slurp**                       | Required for interactive region selection in crop mode. |
-| **wl-clipboard**                | Required for copying screenshots to the clipboard.      |
-
-> [!CAUTION]
-> A [Nerd Font](https://www.nerdfonts.com/) is required to display default glyphs in the freeze mode toolbar. Check the [configuration section](#configuration) for details on customizing icons.
+[Install](#installation) · [Usage](#usage) · [Keybindings](#keybindings) · [Configuration](#configuration)
 
 ## Installation
 
 ### Arch Linux (AUR)
 
-- `hyprcrop`: [build from source package](https://aur.archlinux.org/packages/hyprcrop)
+Install either the [source package](https://aur.archlinux.org/packages/hyprcrop)
+or the [prebuilt package](https://aur.archlinux.org/packages/hyprcrop-bin).
 
 ```sh
-yay -S hyprcrop        # builds from source
+yay -S hyprcrop       # Build from source
 ```
-
-- `hyprcrop-bin`: [prebuilt binary package](https://aur.archlinux.org/packages/hyprcrop-bin)
 
 ```sh
-yay -S hyprcrop-bin    # prebuilt binary
+yay -S hyprcrop-bin   # Install the prebuilt binary
 ```
 
-### Build from source (Manual)
+### GitHub Releases
 
-> [!WARNING]
-> This method will install the latest commit, which may be unstable. For a stable release, build from a [tagged release](https://github.com/ry2x/hyprcrop/releases).
+Download the Linux x86-64 `hyprcrop` binary from [GitHub Releases](https://github.com/ry2x/hyprcrop/releases).
+From the download directory, install it into a directory on your `PATH`.
+
+```sh
+install -Dm755 ./hyprcrop "$HOME/.local/bin/hyprcrop"
+```
+
+### Build from source
+
+Use the stable Rust toolchain. The release build on Debian-based systems uses
+`libwayland-dev` and `pkg-config`. For a stable build, check out a
+[release tag](https://github.com/ry2x/hyprcrop/tags) before running Cargo.
 
 ```sh
 git clone https://github.com/ry2x/hyprcrop.git
 cd hyprcrop
-cargo build --frozen --release
-install -Dm755 target/release/hyprcrop ~/.local/bin/
-# Optional: Run tests to verify everything is working before installing
-cargo test --frozen
+cargo build --release --locked
+install -Dm755 target/release/hyprcrop "$HOME/.local/bin/hyprcrop"
 ```
+
+### Runtime requirements
+
+Run HyprCrop inside a Hyprland or MangoWM Wayland session. HyprCrop detects the
+compositor from its IPC socket. Set `HYPRCROP_COMPOSITOR=hyprland` or
+`HYPRCROP_COMPOSITOR=mango` to choose one explicitly.
+
+| Requirement | Used for |
+| --- | --- |
+| `wl-clipboard` | Copying the saved PNG with `wl-copy` |
+| `slurp` | Selecting a region with `hyprcrop crop` |
+| Desktop notification daemon | Showing capture notifications over D-Bus |
+| `xdg-open` | Opening screenshots from the default notification action |
+| [Nerd Font](https://www.nerdfonts.com/) | Displaying the default freeze toolbar glyphs |
 
 ## Usage
 
-```sh
+```text
 hyprcrop [--config <FILE>] <SUBCOMMAND>
 ```
 
-| Subcommand        | Description                                                                          |
-| :---------------- | :----------------------------------------------------------------------------------- |
-| `crop`            | Select a region with slurp and capture it                                            |
-| `window [ADDRESS]` | Capture a window by address, or capture the focused window if omitted                 |
-| `monitor`         | Capture the focused monitor                                                          |
-| `all`             | Capture all monitors                                                                 |
-| `freeze`          | Freeze screen and select interactively                                               |
-| `generate-config` | Write a default config file                                                          |
+| Subcommand | What it does |
+| --- | --- |
+| `crop` | Selects a region with `slurp` and captures it |
+| `window [ADDRESS]` | Captures the focused window or the specified visible window |
+| `monitor` | Captures the focused monitor |
+| `all` | Captures all monitors in one image |
+| `freeze` | Freezes the desktop so you can choose what to capture |
+| `generate-config` | Writes a default TOML configuration |
 
-After capture, the screenshot is saved to disk and copied to the clipboard. A desktop notification is shown on success or failure.
-If the filename already exists, HyprCrop adds a numbered suffix such as `-1.png` or `-2.png` and prints the path it saved.
-
-### Global flag
-
-`--config <FILE>` / `-c <FILE>` — Load config from a custom path instead of the default.
-Works with every subcommand, including `generate-config`.
-
-```sh
-hyprcrop --config ~/.config/hyprcrop/work.toml freeze
-```
-
-### Window capture
-
-Run `hyprcrop window` to capture the focused window. Pass an address to
-capture a specific visible window without focusing it first. Hidden or
-unknown windows return an error.
-
-```sh
-# Hyprland: use the 0x-prefixed address from `hyprctl -j clients`.
-hyprcrop window 0x123456
-
-# MangoWM: use the decimal client ID from the `get all-clients` IPC response.
-hyprcrop window 123456
-```
-
-By default, window capture uses Wayland screencopy, so overlapping windows
-can appear in the screenshot. In this mode, the `window` subcommand crops the
-image from the monitor containing the top-left corner of the capture
-rectangle. On Hyprland, set `window_use_toplevel_export = true` to try
-capturing the window surface directly. If export fails, HyprCrop uses
-screencopy.
+Each capture saves a PNG. If a filename is taken, HyprCrop adds a numbered
+suffix such as `-1.png`. After a successful clipboard copy, HyprCrop prints the
+saved path to stdout. Desktop notifications are enabled by default.
 
 ### Freeze mode
 
-If a keybinding runs `hyprcrop portal`, change it to `hyprcrop freeze`. Choose
-**Window** or **Monitor** in the toolbar, then click the target to capture it.
+Run `hyprcrop freeze` and select a mode in the toolbar.
 
-Freeze mode overlays the screen and lets you switch capture type via a toolbar:
+| Mode | How to capture |
+| --- | --- |
+| Crop | Drag to select a rectangle |
+| Window | Hover over a window and click it |
+| Monitor | Hover over a monitor and click it |
+| All | Click the button to capture all monitors immediately |
+| Close | Click the button or press `Escape` to cancel |
 
-![bar-image](./bar.png)
+On MangoWM, window selection uses visible clients and the focused-client
+signal. Selection can be ambiguous when unfocused windows overlap, and the
+overlay skips separate hit testing for panels.
 
-| Mode    | Behavior                        |
-| :------ | :------------------------------ |
-| Crop    | Drag to draw a custom rectangle |
-| Window  | Hover and click a window        |
-| Monitor | Hover and click a monitor       |
-| All     | Capture everything instantly    |
-| Close   | Cancel (same as Escape)         |
+### Window capture
 
-Icon glyphs can be customized in the config file. Check the [configuration section](#configuration) for details.
+Pass an address to capture a visible window without focusing it first.
+Hyprland uses a `0x`-prefixed hexadecimal address. MangoWM uses the decimal
+`id` from its client list. [MangoWM IPC documentation](https://mangowm.github.io/docs/wm/ipc/)
 
-**Keyboard:** `Escape` cancels and exits.
+```sh
+# Hyprland
+hyprctl -j clients
+hyprcrop window 0x123456
 
-### Hyprland key-bind example
-
-- `~/.config/hypr/hyprland.conf`
-
-```ini
-bindd = SUPER, S, ScreenshotMonitor,    exec, hyprcrop monitor
-bindd = SUPER SHIFT, S, FreezeMode,     exec, hyprcrop freeze
-bindd = , Print, ScreenshotFull,        exec, hyprcrop all
+# MangoWM
+mmsg get all-clients
+hyprcrop window 123456
 ```
 
-- `~/.config/hypr/hyprland.lua`
+Both compositors default to Wayland screencopy, so overlapping windows can
+appear in the saved image. The `window` subcommand crops the output containing
+the capture rectangle's top-left corner. A window spanning multiple outputs
+is clipped to that output. If the corner lies outside every output, the
+command fails. [Off-screen windows](https://github.com/ry2x/hyprcrop/issues/47) ·
+[Windows spanning outputs](https://github.com/ry2x/hyprcrop/issues/53)
+
+On Hyprland, set `window_use_toplevel_export = true` to capture the window
+surface directly in `window` and in freeze mode. HyprCrop falls back to
+screencopy if the export fails.
+
+## Keybindings
+
+### Hyprland
+
+Add these bindings to `~/.config/hypr/hyprland.lua`.
 
 ```lua
-hl.bind("SUPER + S",            hl.dsp.exec_cmd("hyprcrop monitor") )
-hl.bind("SUPER + SHIFT + S",    hl.dsp.exec_cmd("hyprcrop freeze") )
-hl.bind("Print",                hl.dsp.exec_cmd("hyprcrop all") )
+hl.bind("SUPER + S", hl.dsp.exec_cmd("hyprcrop monitor"))
+hl.bind("SUPER + SHIFT + S", hl.dsp.exec_cmd("hyprcrop freeze"))
+hl.bind("Print", hl.dsp.exec_cmd("hyprcrop all"))
 ```
 
-### MangoWM key-bind example
+Use this syntax if your session loads `~/.config/hypr/hyprland.conf`.
+
+```ini
+bind = SUPER, S, exec, hyprcrop monitor
+bind = SUPER SHIFT, S, exec, hyprcrop freeze
+bind = , Print, exec, hyprcrop all
+```
+
+### MangoWM
+
+Add these bindings to `~/.config/mango/config.conf`.
 
 ```ini
 bind=NONE,Print,spawn,hyprcrop all
@@ -163,154 +154,42 @@ bind=CTRL+SHIFT,Print,spawn,hyprcrop window
 bind=CTRL+SUPER,Print,spawn,hyprcrop freeze
 ```
 
-### Compositor support
-
-| Feature | Hyprland | MangoWM |
-| :------ | :------: | :------: |
-| crop / monitor / all | ✅ | ✅ |
-| focused or addressed window | ✅ | ✅ |
-| freeze selection | ✅ | ✅* |
-| window capture method | Screencopy or optional toplevel export | Screencopy |
-
-\* MangoWM does not currently expose layer-shell geometry or complete fstack
-ordering through IPC. Freeze Mode uses visible clients and the focused-client
-signal; overlapping unfocused windows may therefore be ambiguous, and panels
-are not separately hit-tested.
-
 ## Configuration
 
-Config file location: `~/.config/hyprcrop/config.toml`
-
-Generate a default config with:
+HyprCrop uses `$XDG_CONFIG_HOME/hyprcrop/config.toml` (usually
+`~/.config/hyprcrop/config.toml`). It uses built-in defaults when the file is
+absent. Generate a config to see all settings and their defaults.
 
 ```sh
 hyprcrop generate-config
-# Already exists? Use --force to overwrite:
-hyprcrop generate-config --force
-# Write to a custom path:
-hyprcrop --config ~/my-config.toml generate-config
+hyprcrop -c "$HOME/.config/hyprcrop/work.toml" generate-config
+hyprcrop -c "$HOME/.config/hyprcrop/work.toml" freeze
 ```
 
-### Example configs
+`-c <FILE>` and `--config <FILE>` work with every subcommand. Use
+`generate-config --force` to overwrite the selected configuration file.
 
-> [!WARNING]
-> `freeze_window_use_toplevel_export` has been renamed to `window_use_toplevel_export`.
-> If you have an existing config with the old key, you will be warned about deprecated keys when the config is loaded.
-> Update your config by replacing `freeze_window_use_toplevel_export` with `window_use_toplevel_export` to remove the warning.
+| Setting | What it controls |
+| --- | --- |
+| `save_path` | Screenshot directory. Defaults to `Screenshots` inside the XDG Pictures directory, or `~/Screenshots` if the Pictures directory is unset. |
+| `filename_pattern` | The `strftime` pattern for the filename. Defaults to `hyprsnap_%Y%m%d_%H%M%S`. HyprCrop appends `.png`. |
+| `toolbar_position` | Where the freeze toolbar appears. Accepts `top` (default), `bottom`, `left`, or `right`. |
+| `capture_window_border` | Includes the Hyprland window border in screencopy crops. Defaults to `false`. |
+| `window_use_toplevel_export` | Enables direct window capture on Hyprland. Defaults to `false`. |
+| `[freeze_glyphs]` | Toolbar labels and text size. Use ordinary characters if you prefer labels that work without a Nerd Font. |
+| `[freeze_buttons]` | Shows or hides individual toolbar buttons. With all capture buttons hidden, drag to select a region. |
+| `[freeze_colors]` | Uses CSS hex colors for the overlay, toolbar, buttons, and selection frames. |
+| `[notifications]` | Enables notifications and customizes their text and Open action. |
+
+The default notification action runs `xdg-open`. To use another application,
+set `success_action` to a command such as `"swayimg {path}"`. HyprCrop appends
+the path if the command omits `{path}`. Set `success_timeout = 0` to send
+the notification without an Open action, or set `enabled = false` to disable
+notifications.
 
 <details>
 
-<summary>Example Config with Descriptions</summary>
-
-```toml
-# Directory where screenshots are saved.
-# Default: ~/Screenshots
-save_path = "~/Pictures/Screenshots"
-
-# strftime-style filename template (no extension — .png is appended automatically).
-# Default: "hyprsnap_%Y%m%d_%H%M%S"
-filename_pattern = "screenshot_%Y-%m-%d_%H-%M-%S"
-
-# Edge of the screen where the freeze mode toolbar is docked.
-# Options: "top" | "bottom" | "left" | "right"  (default: "top")
-toolbar_position = "top"
-
-# When true, window captures (both immediate `window` and freeze-mode Window
-# selection) include the Hyprland border, expanding the crop area by
-# `general:border_size` on each side. The freeze-mode overlay also draws
-# rounded highlight frames matching `decoration:rounding`.
-# Default: false
-capture_window_border = false
-
-# On Hyprland, try to capture the window surface directly via
-# `hyprland-toplevel-export-v1` in freeze mode and `hyprcrop window`.
-# `capture_window_border` has no effect when toplevel export succeeds.
-# Default: false
-window_use_toplevel_export = false
-
-# Glyphs shown in the freeze mode toolbar.
-# Requires a Nerd Font. Override individual icons as needed.
-[freeze_glyphs]
-crop    = "󰆟"
-window  = ""
-monitor = "󰍹"
-all     = "󰁌"
-cancel  = "󰖭"
-# size = 26.0  # glyph text size inside toolbar buttons (pixels)
-
-# Controls which buttons are visible in the freeze mode toolbar.
-# Set any button to false to hide it. If all capture-mode buttons (crop/window/monitor/all)
-# are false, freeze mode defaults to Crop canvas selection (drag-to-select still works);
-# the toolbar is hidden unless cancel = true.
-[freeze_buttons]
-crop    = true
-window  = true
-monitor = true
-all     = true
-cancel  = true
-
-# ── Notifications ─────────────────────────────────────────────────────────────
-# Variables: {path} = saved file path (success_summary, success_body, success_action); {error} = error message (error_summary, error_body).
-[notifications]
-enabled          = true
-success_action   = "xdg-open"   # command run when notification is clicked; shell-split, use {path} placeholder or path is appended
-success_timeout  = 5000         # ms to wait for action; 0 = fire-and-forget (no "Open" button)
-success_summary  = "Screenshot saved"
-success_body     = "{path}"
-error_summary    = "Screenshot failed"
-error_body       = "{error}"
-
-# ── Freeze mode UI colors ─────────────────────────────────────────────────────
-# All colors are CSS-style hex strings: "#RRGGBBAA" (or "#RRGGBB", "#RGBA", "#RGB").
-# Every key is optional; omitted keys fall back to the built-in defaults shown below.
-
-[freeze_colors.overlay]
-background = "#00000059"  # dim over frozen screen
-
-[freeze_colors.toolbar]
-background = "#141414D9"  # toolbar pill background
-
-[freeze_colors.button]
-idle_background   = "#797A7DFF"
-idle_text         = "#E6E6E6FF"
-active_background = "#5865F2FF"
-active_text       = "#FFFFFFFF"
-hover_background  = "#6B79F5FF"
-hover_text        = "#FFFFFFFF"
-
-[freeze_colors.cancel_button]
-idle_background  = "#C3423FFF"
-idle_text        = "#FFFFFFFF"
-hover_background = "#D44A47FF"
-hover_text       = "#FFFFFFFF"
-
-[freeze_colors.window_frame]
-fill_idle      = "#4585FF33"
-fill_hovered   = "#4585FF8C"
-stroke_idle    = "#4D99FFB3"
-stroke_hovered = "#4D99FFFF"
-label_text     = "#FFFFFFFF"  # "window title" label
-hint_text      = "#CCE6FFE6"  # "Click to capture"
-
-[freeze_colors.monitor_frame]
-fill_idle      = "#4585FF14"
-fill_hovered   = "#4585FF66"
-stroke_idle    = "#4D99FF59"
-stroke_hovered = "#4D99FFFF"
-label_text     = "#FFFFFFFF"  # "monitor name" label eg, "DP-1"
-hint_text      = "#CCE6FFE6"  # "Click to capture"
-name_text_idle = "#FFFFFF80"  # monitor name when not hovered
-
-[freeze_colors.crop_frame]
-stroke     = "#FFFFFFFF"
-label_text = "#FFFFFFFF"      # "W × H" size label
-```
-
-</details>
-
-<details>
-
-<summary>Matugen Theme Example</summary>
+<summary>Matugen theme example</summary>
 
 - `~/.config/matugen/config.toml`
 
