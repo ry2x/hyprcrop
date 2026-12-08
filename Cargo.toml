@@ -45,7 +45,11 @@ wayland-protocols = { version = "0.32", features = [
     "unstable",
     "wayland-client",
 ] }
-nix = { version = "0.31", features = ["fs", "poll"] }
+nix = { version = "0.31", features = [
+    "feature",
+    "fs",
+    "poll",
+] }
 memmap2 = "0.9"
 notify-rust = "4.16"
 shell-words = "1.1.1"
