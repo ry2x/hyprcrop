@@ -4,11 +4,16 @@
 pkgname=hyprcrop-git
 pkgver=r0.0000000
 pkgrel=1
-pkgdesc="A fast, Hyprland-native screenshot tool written in Rust"
+pkgdesc="Wayland screenshot tool for Hyprland and MangoWM"
 arch=('x86_64')
 url="https://github.com/ry2x/hyprcrop"
 license=('MIT')
-depends=('slurp' 'wl-clipboard' 'hyprland' 'libnotify')
+depends=('slurp' 'wl-clipboard' 'libnotify')
+optdepends=(
+    'hyprland: Hyprland compositor support'
+    'mangowm: MangoWM compositor support'
+    'xdg-utils: open screenshots from desktop notifications'
+)
 makedepends=('rust' 'cargo' 'pkgconf' 'git')
 provides=('hyprcrop')
 conflicts=('hyprcrop')
