@@ -1098,7 +1098,7 @@ pub fn app_subscription(state: &AppState) -> Subscription<Message> {
 mod tests {
     use super::*;
     use crate::domain::types::WorkspaceId;
-    use crate::platform::system::hyprland::{parse_monitors, parse_windows};
+    use crate::platform::system::hyprland::{parse_scene_monitors, parse_windows};
     use serde_json::json;
 
     #[test]
@@ -1126,7 +1126,10 @@ mod tests {
                 },
             ]))
             .unwrap();
-            let windows = parse_windows(clients, &parse_monitors(monitors));
+            let windows = parse_windows(
+                clients,
+                &parse_scene_monitors(monitors, None, &HashMap::new()),
+            );
             assert_eq!(windows.len(), 2);
             assert_eq!(windows[0].pinned, pinned);
             assert!(!windows[1].pinned);

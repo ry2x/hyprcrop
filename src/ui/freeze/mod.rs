@@ -19,7 +19,7 @@ use iced::Task;
 use iced::widget::image as iced_image;
 use iced_layershell::{
     reexport::{Anchor, IcedId, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption},
-    settings::LayerShellSettings,
+    settings::{LayerShellSettings, Settings},
 };
 use std::{
     collections::HashMap,
@@ -35,7 +35,7 @@ use crate::domain::constants::FREEZE_LAYER_NAMESPACE;
 use crate::domain::error::{AppError, Result};
 use crate::domain::types::{BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo};
 use crate::platform::capture::screencopy::{self, CapturedFrame};
-use crate::platform::capture::toplevel_export;
+use crate::platform::capture::{toplevel_export, wl_shared};
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
 use crate::platform::system::hyprland::WorkspaceEvents;
 
@@ -201,7 +201,7 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
 
     let result: Arc<Mutex<Option<Option<FreezeSelection>>>> = Arc::new(Mutex::new(None));
 
-    {
+    let can_export_live = {
         let result_clone = result.clone();
         let mut window_to_monitor: HashMap<IcedId, usize> = HashMap::new();
 
@@ -236,6 +236,8 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
         let colors = cfg.freeze_colors;
         let freeze_buttons = cfg.freeze_buttons;
 
+        let mut session = wl_shared::connect_wayland()?;
+        let (overlay_connection, can_export_live) = session.overlay_connection();
         iced_layershell::daemon(
             move || {
                 let spawn_tasks: Vec<Task<Message>> = extra_specs
@@ -271,6 +273,10 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
             app_view,
         )
         .subscription(app_subscription)
+        .settings(Settings {
+            with_connection: Some(overlay_connection.into()),
+            ..Default::default()
+        })
         .layer_settings(LayerShellSettings {
             layer: Layer::Overlay,
             anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
@@ -281,12 +287,19 @@ pub fn run_freeze(cfg: &Config) -> Result<PathBuf> {
         })
         .run()
         .map_err(|e| AppError::LayerShell(e.to_string()))?;
-    }
+        can_export_live
+    };
 
     let selected = result
         .lock()
         .expect("UI thread panicked and poisoned result mutex")
-        .take();
+        .take()
+        .map(|selection| match selection {
+            Some(FreezeSelection::ToplevelWindow(window)) if !can_export_live => Some(
+                FreezeSelection::Region(window.rect.expand(border_style.border_size)),
+            ),
+            selection => selection,
+        });
 
     let out_path = cfg.output_path();
 

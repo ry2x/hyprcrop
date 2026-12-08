@@ -1,5 +1,5 @@
 use wayland_client::{
-    Dispatch, QueueHandle, WEnum, delegate_noop,
+    Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
@@ -62,22 +62,49 @@ impl CaptureState {
     }
 }
 
+struct CaptureResources(CaptureState);
+
+impl Drop for CaptureResources {
+    fn drop(&mut self) {
+        let state = &self.0;
+        for frame in &state.frames {
+            frame.frame.destroy();
+            if let Some(buffer) = &frame.buffer {
+                buffer.destroy();
+            }
+        }
+        for output in &state.outputs {
+            if let Some(xdg_output) = &output.xdg_output {
+                xdg_output.destroy();
+            }
+            if output.output.version() >= 3 {
+                output.output.release();
+            }
+        }
+        if let Some(manager) = &state.xdg_output_manager {
+            manager.destroy();
+        }
+        if let Some(manager) = &state.screencopy_manager {
+            manager.destroy();
+        }
+        if let Some(shm) = &state.shm
+            && shm.version() >= 2
+        {
+            shm.release();
+        }
+    }
+}
+
 use super::wl_shared;
 
-/// Initialize a Wayland connection, discover globals, and resolve xdg-output names.
-fn init_wayland() -> Result<(wayland_client::EventQueue<CaptureState>, CaptureState)> {
-    let conn = wayland_client::Connection::connect_to_env()
-        .map_err(|_| AppError::Wayland("Failed to connect to Wayland".to_string()))?;
-    let display = conn.display();
-    let mut event_queue = conn.new_event_queue();
+/// Discover globals and resolve xdg-output names.
+fn init_wayland(
+    session: &mut wl_shared::WaylandSession,
+) -> Result<(wayland_client::EventQueue<CaptureState>, CaptureResources)> {
+    let mut resources = CaptureResources(CaptureState::new());
+    let state = &mut resources.0;
+    let mut event_queue = session.discover_globals(state)?;
     let qh = event_queue.handle();
-
-    let mut state = CaptureState::new();
-    let _registry = display.get_registry(&qh, ());
-
-    event_queue
-        .roundtrip(&mut state)
-        .map_err(|e| AppError::Wayland(format!("Wayland roundtrip failed: {e}")))?;
 
     let xdg_mgr = state
         .xdg_output_manager
@@ -90,19 +117,21 @@ fn init_wayland() -> Result<(wayland_client::EventQueue<CaptureState>, CaptureSt
     }
 
     event_queue
-        .roundtrip(&mut state)
+        .roundtrip(state)
         .map_err(|e| AppError::Wayland(format!("Wayland roundtrip failed: {e}")))?;
 
-    Ok((event_queue, state))
+    Ok((event_queue, resources))
 }
 
 /// Fetch logical sizes from the same output discovery used for screencopy.
 pub(crate) fn output_logical_sizes() -> Result<HashMap<String, (i32, i32)>> {
-    let (_, state) = init_wayland()?;
-    Ok(state
+    let mut session = wl_shared::connect_wayland()?;
+    let (_, resources) = init_wayland(&mut session)?;
+    Ok(resources
+        .0
         .outputs
-        .into_iter()
-        .filter_map(|out| Some((out.name?, out.logical_size?)))
+        .iter()
+        .filter_map(|out| Some((out.name.clone()?, out.logical_size?)))
         .collect())
 }
 
@@ -125,10 +154,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
         {
             match interface.as_str() {
                 "wl_output" => {
-                    // Bind at the version the compositor advertises, capped at v1.
-                    // We only need basic output enumeration; xdg_output handles naming.
+                    // Version 3 adds the release request. Xdg-output still supplies names.
                     let output =
-                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(1), qh, ());
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(3), qh, ());
                     state.outputs.push(OutputInfo {
                         output,
                         name: None,
@@ -138,7 +166,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
                 }
                 "wl_shm" => {
                     state.shm =
-                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(2), qh, ()));
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(
@@ -375,11 +403,12 @@ fn capture_frames<F, R>(names: &[&str], f: F) -> Result<R>
 where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
-    capture_initialized_frames(init_wayland()?, names, f)
+    let mut session = wl_shared::connect_wayland()?;
+    capture_initialized_frames(init_wayland(&mut session)?, names, f)
 }
 
 fn capture_initialized_frames<F, R>(
-    (mut event_queue, mut state): (wayland_client::EventQueue<CaptureState>, CaptureState),
+    (mut event_queue, mut resources): (wayland_client::EventQueue<CaptureState>, CaptureResources),
     names: &[&str],
     f: F,
 ) -> Result<R>
@@ -387,6 +416,7 @@ where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
     let qh = event_queue.handle();
+    let state = &mut resources.0;
 
     let screencopy_mgr = state
         .screencopy_manager
@@ -433,7 +463,7 @@ where
         }
     }
 
-    wl_shared::dispatch_until(&mut event_queue, &mut state, Duration::from_secs(10), |s| {
+    wl_shared::dispatch_until(&mut event_queue, state, Duration::from_secs(10), |s| {
         s.frames.iter().all(|f| f.ready || f.failed)
     })?;
 
@@ -536,10 +566,20 @@ pub fn capture_all_monitors_physical(monitors: &[MonitorInfo]) -> Result<Vec<Cap
 /// Discover Wayland outputs now and request their frames when the closure is called.
 pub(crate) fn prepare_physical_capture()
 -> Result<impl FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>> {
-    let initialized = init_wayland()?;
+    let mut session = wl_shared::connect_wayland()?;
+    // Discovery may run concurrently with Hyprland metadata collection, which
+    // also needs Wayland on older releases. Defer setup on shared sockets.
+    let initialized = if session.is_inherited() {
+        None
+    } else {
+        Some(init_wayland(&mut session)?)
+    };
     Ok(move |monitors: &[MonitorInfo]| {
         let names = validated_monitor_names(monitors)?;
-        let (_, state) = &initialized;
+        let Some(initialized) = initialized else {
+            return capture_frames(&names, |frames| collect_physical_frames(frames, monitors));
+        };
+        let (_, CaptureResources(state)) = &initialized;
         if names.iter().any(|name| {
             !state
                 .outputs

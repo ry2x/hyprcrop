@@ -48,6 +48,7 @@ wayland-protocols = { version = "0.32", features = [
 nix = { version = "0.31", features = [
     "fs",
     "poll",
+    "socket",
 ] }
 memmap2 = "0.9"
 notify-rust = "4.16"

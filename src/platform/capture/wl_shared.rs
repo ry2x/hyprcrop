@@ -7,7 +7,9 @@
 //! protocol dialect.
 
 use std::{
-    os::fd::AsFd,
+    os::{fd::AsFd, unix::net::UnixStream},
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -15,14 +17,180 @@ use image::Rgba;
 use memmap2::MmapMut;
 use nix::{
     poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::memfd,
+    sys::{
+        memfd,
+        socket::{getsockopt, sockopt::PeerCredentials},
+    },
 };
 use wayland_client::{
-    Dispatch, EventQueue, QueueHandle, WEnum,
-    protocol::{wl_buffer, wl_shm, wl_shm_pool},
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum,
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
+    protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool},
 };
 
 use crate::domain::error::{AppError, Result};
+
+struct RegistryState;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for RegistryState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // GlobalList updates its own snapshot before forwarding registry events.
+    }
+}
+
+struct InheritedWayland {
+    connection: Connection,
+    registry: Option<(GlobalList, EventQueue<RegistryState>)>,
+}
+
+pub(crate) struct WaylandSession {
+    connection: Connection,
+    inherited: Option<MutexGuard<'static, Option<InheritedWayland>>>,
+}
+
+impl WaylandSession {
+    pub fn is_inherited(&self) -> bool {
+        self.inherited.is_some()
+    }
+
+    /// Give the overlay a connection and report whether live export can follow it.
+    pub fn overlay_connection(&mut self) -> (Connection, bool) {
+        let Some(inherited) = &mut self.inherited else {
+            return (self.connection.clone(), true);
+        };
+        if let Some(named) =
+            named_display_path().and_then(|path| matching_named_connection(&self.connection, &path))
+        {
+            return (named, true);
+        }
+
+        // Closing the last connection owner releases the overlay surfaces.
+        inherited.take();
+        (self.connection.clone(), false)
+    }
+
+    pub fn discover_globals<S>(&mut self, state: &mut S) -> Result<EventQueue<S>>
+    where
+        S: Dispatch<wl_registry::WlRegistry, ()> + 'static,
+    {
+        let mut queue = self.connection.new_event_queue();
+        let handle = queue.handle();
+        if let Some(inherited) = &mut self.inherited {
+            let inherited = inherited
+                .as_mut()
+                .expect("inherited connection is initialized");
+            let (globals, registry_queue) = if let Some(registry) = &mut inherited.registry {
+                // Process pending hotplug before taking another globals snapshot.
+                self.connection.roundtrip().map_err(roundtrip_error)?;
+                registry
+            } else {
+                inherited.registry.insert(
+                    registry_queue_init::<RegistryState>(&self.connection)
+                        .map_err(roundtrip_error)?,
+                )
+            };
+            registry_queue
+                .dispatch_pending(&mut RegistryState)
+                .map_err(roundtrip_error)?;
+
+            for global in globals.contents().clone_list() {
+                S::event(
+                    state,
+                    globals.registry(),
+                    wl_registry::Event::Global {
+                        name: global.name,
+                        interface: global.interface,
+                        version: global.version,
+                    },
+                    &(),
+                    &self.connection,
+                    &handle,
+                );
+            }
+        } else {
+            let _registry = self.connection.display().get_registry(&handle, ());
+            queue.roundtrip(state).map_err(roundtrip_error)?;
+        }
+        Ok(queue)
+    }
+}
+
+impl Drop for WaylandSession {
+    fn drop(&mut self) {
+        if self.is_inherited() {
+            // Send queued destructor requests before another operation starts.
+            let _ = self.connection.flush();
+        }
+    }
+}
+
+fn named_display_path() -> Option<PathBuf> {
+    let display = PathBuf::from(std::env::var_os("WAYLAND_DISPLAY")?);
+    if display.is_absolute() {
+        return Some(display);
+    }
+    let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+    runtime.is_absolute().then(|| runtime.join(display))
+}
+
+fn matching_named_connection(inherited: &Connection, path: &Path) -> Option<Connection> {
+    let stream = UnixStream::connect(path).ok()?;
+    if !same_wayland_peer(inherited, &stream) {
+        return None;
+    }
+    Connection::from_socket(stream).ok()
+}
+
+fn same_wayland_peer(a: &impl AsFd, b: &impl AsFd) -> bool {
+    let Ok(a) = getsockopt(a, PeerCredentials) else {
+        return false;
+    };
+    let Ok(b) = getsockopt(b, PeerCredentials) else {
+        return false;
+    };
+    a.pid() > 0 && a == b
+}
+
+fn roundtrip_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Wayland(format!("Wayland roundtrip failed: {error}"))
+}
+
+/// Connect to Wayland and take exclusive use of the backend for inherited sockets.
+pub(crate) fn connect_wayland() -> Result<WaylandSession> {
+    // connect_to_env takes ownership of the inherited descriptor and removes
+    // WAYLAND_SOCKET. Keep that connection and serialize its event readers.
+    static INHERITED: Mutex<Option<InheritedWayland>> = Mutex::new(None);
+    let mut inherited = INHERITED
+        .lock()
+        .map_err(|_| AppError::Wayland("Wayland connection lock poisoned".to_string()))?;
+    if let Some(existing) = inherited.as_ref() {
+        return Ok(WaylandSession {
+            connection: existing.connection.clone(),
+            inherited: Some(inherited),
+        });
+    }
+
+    let uses_inherited_socket = std::env::var_os("WAYLAND_SOCKET").is_some();
+    let connection = Connection::connect_to_env()
+        .map_err(|_| AppError::Wayland("Failed to connect to Wayland".to_string()))?;
+    if uses_inherited_socket {
+        *inherited = Some(InheritedWayland {
+            connection: connection.clone(),
+            registry: None,
+        });
+    }
+    Ok(WaylandSession {
+        connection,
+        inherited: uses_inherited_socket.then_some(inherited),
+    })
+}
 
 // ── dispatch_until ─────────────────────────────────────────────────────────────
 
@@ -381,6 +549,122 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_named_connection_requires_matching_peer() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "HYPRCROP_TEST_WAYLAND_NAMED_SOCKET";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let _listener = UnixListener::bind(path).unwrap();
+            println!("listener ready");
+            std::io::stdout().flush().unwrap();
+            std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let same_peer = dir.path().join("same-peer");
+        let different_peer = dir.path().join("different-peer");
+        let _listener = UnixListener::bind(&same_peer).unwrap();
+        let (socket, _other_end) = UnixStream::pair().unwrap();
+        let inherited = Connection::from_socket(socket).unwrap();
+        assert!(matching_named_connection(&inherited, &same_peer).is_some());
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "overlay_named_connection_requires_matching_peer",
+                "--nocapture",
+            ])
+            .env(CHILD, &different_peer)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            stdout
+                .by_ref()
+                .lines()
+                .any(|line| line.unwrap() == "listener ready")
+        );
+        let matched = matching_named_connection(&inherited, &different_peer);
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        assert!(matched.is_none());
+    }
+
+    #[test]
+    fn inherited_socket_is_reused_after_output_discovery() {
+        const CHILD: &str = "HYPRCROP_TEST_INHERITED_WAYLAND";
+        const MISSING_XDG_OUTPUT: &str = "zxdg_output_manager_v1 not available";
+        if std::env::var_os(CHILD).is_some() {
+            use crate::platform::capture::screencopy;
+
+            let discovery_error = screencopy::output_logical_sizes().unwrap_err();
+            assert!(discovery_error.to_string().contains(MISSING_XDG_OUTPUT));
+            assert!(std::env::var_os("WAYLAND_SOCKET").is_none());
+            let capture = || {
+                let capture_error = screencopy::capture_monitor("DP-1").unwrap_err();
+                assert!(capture_error.to_string().contains(MISSING_XDG_OUTPUT));
+            };
+            std::thread::scope(|scope| {
+                scope.spawn(capture);
+                scope.spawn(capture);
+            });
+            return;
+        }
+
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::{net::UnixStream, process::CommandExt};
+        use std::process::Command;
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let fd = client.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("inherited_socket_is_reused_after_output_discovery")
+            .env(CHILD, "1")
+            .env("WAYLAND_SOCKET", fd.to_string())
+            .env_remove("WAYLAND_DISPLAY");
+        // SAFETY: The socket is alive when we spawn. Only the async-signal-safe
+        // fcntl call runs in the child to let the socket survive exec.
+        unsafe {
+            command.pre_exec(move || {
+                if nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(client);
+
+        let mut serve = || -> std::io::Result<()> {
+            server.set_read_timeout(Some(Duration::from_secs(3)))?;
+            for request_size in [24, 12, 12] {
+                // The first operation creates the registry. Later callers
+                // synchronize the same registry without creating another one.
+                let mut requests = [0; 24];
+                server.read_exact(&mut requests[..request_size])?;
+                let sync = &requests[request_size - 12..request_size];
+                assert_eq!(u32::from_ne_bytes(sync[4..8].try_into().unwrap()), 12 << 16);
+                let callback = u32::from_ne_bytes(sync[8..12].try_into().unwrap());
+                let reply = [callback, 12 << 16, 0, 1, (12 << 16) | 1, callback];
+                server.write_all(&reply.map(u32::to_ne_bytes).concat())?;
+            }
+            Ok(())
+        };
+        let outcome = serve();
+        if outcome.is_err() {
+            let _ = child.kill();
+        }
+        assert!(child.wait().unwrap().success(), "{outcome:?}");
+        outcome.unwrap();
+    }
 
     #[test]
     fn reports_shm_pixel_sizes() {

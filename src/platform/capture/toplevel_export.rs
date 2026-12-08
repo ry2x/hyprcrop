@@ -15,7 +15,7 @@ use std::time::Duration;
 use image::RgbaImage;
 use memmap2::MmapMut;
 use wayland_client::{
-    Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop,
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool},
 };
 use wayland_protocols_hyprland::toplevel_export::v1::client::{
@@ -76,6 +76,31 @@ impl ToplevelExportState {
     }
 }
 
+impl Drop for ToplevelExportState {
+    fn drop(&mut self) {
+        if let Some(frame) = &self.frame_info {
+            frame.frame.destroy();
+            if let Some(buffer) = &frame.buffer {
+                buffer.destroy();
+            }
+        }
+        for toplevel in &self.toplevels {
+            toplevel.handle.destroy();
+        }
+        if let Some(manager) = &self.foreign_manager {
+            manager.stop();
+        }
+        if let Some(manager) = &self.manager {
+            manager.destroy();
+        }
+        if let Some(shm) = &self.shm
+            && shm.version() >= 2
+        {
+            shm.release();
+        }
+    }
+}
+
 // ── Dispatch impls ─────────────────────────────────────────────────────────────
 
 impl Dispatch<wl_registry::WlRegistry, ()> for ToplevelExportState {
@@ -96,7 +121,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ToplevelExportState {
             match interface.as_str() {
                 "wl_shm" => {
                     state.shm =
-                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(2), qh, ()));
                 }
                 "hyprland_toplevel_export_manager_v1" => {
                     state.manager = Some(
@@ -188,7 +213,7 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()>
                 entry.done = true;
             }
             zwlr_foreign_toplevel_handle_v1::Event::Closed => {
-                // Remove closed toplevels so they can't be matched.
+                handle.destroy();
                 state.toplevels.retain(|e| &e.handle != handle);
             }
             _ => {}
@@ -327,19 +352,10 @@ pub fn capture_toplevel_to_path(window: &WindowInfo, out_path: &Path) -> Result<
 }
 
 pub(crate) fn capture_toplevel(window: &WindowInfo) -> Result<RgbaImage> {
-    let conn = Connection::connect_to_env()
-        .map_err(|_| AppError::Wayland("Failed to connect to Wayland".to_string()))?;
-    let display = conn.display();
-    let mut event_queue = conn.new_event_queue();
-    let qh = event_queue.handle();
-
+    let mut session = wl_shared::connect_wayland()?;
     let mut state = ToplevelExportState::new();
-    let _registry = display.get_registry(&qh, ());
-
-    // First roundtrip: bind globals (manager, foreign_manager, shm).
-    event_queue
-        .roundtrip(&mut state)
-        .map_err(|e| AppError::Wayland(format!("Wayland roundtrip failed: {e}")))?;
+    let mut event_queue = session.discover_globals(&mut state)?;
+    let qh = event_queue.handle();
 
     let manager = state
         .manager
