@@ -49,6 +49,7 @@ nix = { version = "0.31", features = [
     "feature",
     "fs",
     "poll",
+    "socket",
 ] }
 memmap2 = "0.9"
 notify-rust = "4.16"

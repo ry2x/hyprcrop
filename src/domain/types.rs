@@ -72,6 +72,8 @@ impl WindowInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub rect: ScreenRect,
+    /// Wayland output transform to apply to screencopy pixels for scene sampling.
+    pub screencopy_transform: u8,
     pub name: String,
     pub focused: bool,
     pub active_workspace: WorkspaceId,

@@ -1,5 +1,5 @@
 use wayland_client::{
-    Dispatch, QueueHandle, WEnum, delegate_noop,
+    Dispatch, Proxy, QueueHandle, WEnum, delegate_noop,
     protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool},
 };
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
@@ -9,8 +9,9 @@ use wayland_protocols_wlr::screencopy::v1::client::{
 
 use crate::domain::error::{AppError, Result};
 use crate::domain::types::{MonitorInfo, ScreenRect};
-use image::{ImageBuffer, Rgba};
+use image::{ImageBuffer, Rgba, imageops};
 use memmap2::MmapMut;
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub struct CaptureState {
@@ -25,6 +26,7 @@ pub struct OutputInfo {
     pub output: wl_output::WlOutput,
     pub name: Option<String>,
     pub xdg_output: Option<zxdg_output_v1::ZxdgOutputV1>,
+    pub logical_size: Option<(i32, i32)>,
 }
 
 pub struct FrameInfo {
@@ -60,22 +62,49 @@ impl CaptureState {
     }
 }
 
+struct CaptureResources(CaptureState);
+
+impl Drop for CaptureResources {
+    fn drop(&mut self) {
+        let state = &self.0;
+        for frame in &state.frames {
+            frame.frame.destroy();
+            if let Some(buffer) = &frame.buffer {
+                buffer.destroy();
+            }
+        }
+        for output in &state.outputs {
+            if let Some(xdg_output) = &output.xdg_output {
+                xdg_output.destroy();
+            }
+            if output.output.version() >= 3 {
+                output.output.release();
+            }
+        }
+        if let Some(manager) = &state.xdg_output_manager {
+            manager.destroy();
+        }
+        if let Some(manager) = &state.screencopy_manager {
+            manager.destroy();
+        }
+        if let Some(shm) = &state.shm
+            && shm.version() >= 2
+        {
+            shm.release();
+        }
+    }
+}
+
 use super::wl_shared;
 
-/// Initialize a Wayland connection, discover globals, and resolve xdg-output names.
-fn init_wayland() -> Result<(wayland_client::EventQueue<CaptureState>, CaptureState)> {
-    let conn = wayland_client::Connection::connect_to_env()
-        .map_err(|_| AppError::Wayland("Failed to connect to Wayland".to_string()))?;
-    let display = conn.display();
-    let mut event_queue = conn.new_event_queue();
+/// Discover globals and resolve xdg-output names.
+fn init_wayland(
+    session: &mut wl_shared::WaylandSession,
+) -> Result<(wayland_client::EventQueue<CaptureState>, CaptureResources)> {
+    let mut resources = CaptureResources(CaptureState::new());
+    let state = &mut resources.0;
+    let mut event_queue = session.discover_globals(state)?;
     let qh = event_queue.handle();
-
-    let mut state = CaptureState::new();
-    let _registry = display.get_registry(&qh, ());
-
-    event_queue
-        .roundtrip(&mut state)
-        .map_err(|e| AppError::Wayland(format!("Wayland roundtrip failed: {e}")))?;
 
     let xdg_mgr = state
         .xdg_output_manager
@@ -88,10 +117,22 @@ fn init_wayland() -> Result<(wayland_client::EventQueue<CaptureState>, CaptureSt
     }
 
     event_queue
-        .roundtrip(&mut state)
+        .roundtrip(state)
         .map_err(|e| AppError::Wayland(format!("Wayland roundtrip failed: {e}")))?;
 
-    Ok((event_queue, state))
+    Ok((event_queue, resources))
+}
+
+/// Fetch logical sizes from the same output discovery used for screencopy.
+pub(crate) fn output_logical_sizes() -> Result<HashMap<String, (i32, i32)>> {
+    let mut session = wl_shared::connect_wayland()?;
+    let (_, resources) = init_wayland(&mut session)?;
+    Ok(resources
+        .0
+        .outputs
+        .iter()
+        .filter_map(|out| Some((out.name.clone()?, out.logical_size?)))
+        .collect())
 }
 
 // --- Dispatch impls ---
@@ -113,19 +154,19 @@ impl Dispatch<wl_registry::WlRegistry, ()> for CaptureState {
         {
             match interface.as_str() {
                 "wl_output" => {
-                    // Bind at the version the compositor advertises, capped at v1.
-                    // We only need basic output enumeration; xdg_output handles naming.
+                    // Version 3 adds the release request. Xdg-output still supplies names.
                     let output =
-                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(1), qh, ());
+                        registry.bind::<wl_output::WlOutput, _, _>(name, version.min(3), qh, ());
                     state.outputs.push(OutputInfo {
                         output,
                         name: None,
                         xdg_output: None,
+                        logical_size: None,
                     });
                 }
                 "wl_shm" => {
                     state.shm =
-                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(1), qh, ()));
+                        Some(registry.bind::<wl_shm::WlShm, _, _>(name, version.min(2), qh, ()));
                 }
                 "zwlr_screencopy_manager_v1" => {
                     state.screencopy_manager = Some(
@@ -169,12 +210,19 @@ impl Dispatch<zxdg_output_v1::ZxdgOutputV1, ()> for CaptureState {
         _: &wayland_client::Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zxdg_output_v1::Event::Name { name } = event {
-            for out in &mut state.outputs {
-                if out.xdg_output.as_ref() == Some(xdg_output) {
-                    out.name = Some(name.clone());
-                }
+        let Some(out) = state
+            .outputs
+            .iter_mut()
+            .find(|out| out.xdg_output.as_ref() == Some(xdg_output))
+        else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::Name { name } => out.name = Some(name),
+            zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
+                out.logical_size = Some((width, height));
             }
+            _ => {}
         }
     }
 }
@@ -285,29 +333,69 @@ pub struct FrameRef<'a> {
 /// Type alias to reduce verbosity of per-monitor capture return types.
 pub type RgbaImage = ImageBuffer<Rgba<u8>, Vec<u8>>;
 
-/// Convert one captured frame to a tightly-packed RGBA buffer.
-fn frame_rgba(fi: &FrameInfo) -> Result<Vec<u8>> {
-    let mmap = fi
-        .mmap
-        .as_ref()
-        .ok_or_else(|| AppError::Screencopy(format!("buffer missing for monitor '{}'", fi.name)))?;
-    let format = fi
-        .format
-        .ok_or_else(|| AppError::Screencopy(format!("format not set for monitor '{}'", fi.name)))?;
-
-    wl_shared::rgba_pixels(mmap, fi.width, fi.height, fi.stride, format)
-        .map_err(|e| AppError::Screencopy(format!("monitor '{}': {e}", fi.name)))
+struct ScreencopyBuffer<'a> {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: WEnum<wl_shm::Format>,
+    pixels: &'a [u8],
+    name: &'a str,
 }
 
-/// Helper to extract a physical ImageBuffer from a captured frame.
-fn extract_image(fi: &FrameInfo) -> Result<RgbaImage> {
-    let pixels = frame_rgba(fi)?;
-    RgbaImage::from_raw(fi.width, fi.height, pixels).ok_or_else(|| {
-        AppError::Screencopy(format!(
-            "invalid image dimensions for monitor '{}'",
-            fi.name
-        ))
-    })
+impl FrameInfo {
+    fn buffer(&self) -> Result<ScreencopyBuffer<'_>> {
+        let pixels = self.mmap.as_deref().ok_or_else(|| {
+            AppError::Screencopy(format!("buffer missing for monitor '{}'", self.name))
+        })?;
+        let format = self.format.ok_or_else(|| {
+            AppError::Screencopy(format!("format not set for monitor '{}'", self.name))
+        })?;
+        Ok(ScreencopyBuffer {
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format,
+            pixels,
+            name: &self.name,
+        })
+    }
+}
+
+impl ScreencopyBuffer<'_> {
+    fn image(&self) -> Result<RgbaImage> {
+        let pixels = wl_shared::rgba_pixels(
+            self.pixels,
+            self.width,
+            self.height,
+            self.stride,
+            self.format,
+        )
+        .map_err(|e| AppError::Screencopy(format!("monitor '{}': {e}", self.name)))?;
+        RgbaImage::from_raw(self.width, self.height, pixels).ok_or_else(|| {
+            AppError::Screencopy(format!(
+                "invalid image dimensions for monitor '{}'",
+                self.name
+            ))
+        })
+    }
+
+    fn scene_image(&self, monitor: &MonitorInfo) -> Result<RgbaImage> {
+        Ok(orient_image(self.image()?, monitor.screencopy_transform))
+    }
+}
+
+/// Convert native buffer axes to the logical output's axes (clockwise in image coordinates).
+fn orient_image(image: RgbaImage, transform: u8) -> RgbaImage {
+    let mut oriented = match transform {
+        1 | 5 => imageops::rotate90(&image),
+        2 | 6 => imageops::rotate180(&image),
+        3 | 7 => imageops::rotate270(&image),
+        _ => image,
+    };
+    if matches!(transform, 4..=7) {
+        imageops::flip_horizontal_in_place(&mut oriented);
+    }
+    oriented
 }
 
 /// Helper to capture a set of outputs and provide the resulting frames to a closure.
@@ -315,11 +403,12 @@ fn capture_frames<F, R>(names: &[&str], f: F) -> Result<R>
 where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
-    capture_initialized_frames(init_wayland()?, names, f)
+    let mut session = wl_shared::connect_wayland()?;
+    capture_initialized_frames(init_wayland(&mut session)?, names, f)
 }
 
 fn capture_initialized_frames<F, R>(
-    (mut event_queue, mut state): (wayland_client::EventQueue<CaptureState>, CaptureState),
+    (mut event_queue, mut resources): (wayland_client::EventQueue<CaptureState>, CaptureResources),
     names: &[&str],
     f: F,
 ) -> Result<R>
@@ -327,6 +416,7 @@ where
     F: FnOnce(&[FrameInfo]) -> Result<R>,
 {
     let qh = event_queue.handle();
+    let state = &mut resources.0;
 
     let screencopy_mgr = state
         .screencopy_manager
@@ -373,7 +463,7 @@ where
         }
     }
 
-    wl_shared::dispatch_until(&mut event_queue, &mut state, Duration::from_secs(10), |s| {
+    wl_shared::dispatch_until(&mut event_queue, state, Duration::from_secs(10), |s| {
         s.frames.iter().all(|f| f.ready || f.failed)
     })?;
 
@@ -401,7 +491,14 @@ where
 
 /// Capture a single monitor at full physical resolution.
 pub fn capture_monitor(monitor_name: &str) -> Result<RgbaImage> {
-    capture_frames(&[monitor_name], |frames| extract_image(&frames[0]))
+    capture_frames(&[monitor_name], |frames| frames[0].buffer()?.image())
+}
+
+/// Capture a monitor in scene orientation, retaining its physical resolution.
+pub(crate) fn capture_monitor_for_scene(monitor: &MonitorInfo) -> Result<RgbaImage> {
+    capture_frames(&[&monitor.name], |frames| {
+        frames[0].buffer()?.scene_image(monitor)
+    })
 }
 
 /// Logical bounding box of all monitors: `(min_x, min_y, width, height)`.
@@ -463,16 +560,26 @@ fn composite_buffer(width: u32, height: u32) -> Result<Vec<u8>> {
 /// only composes the region the user selects, after the overlay closes.
 pub fn capture_all_monitors_physical(monitors: &[MonitorInfo]) -> Result<Vec<CapturedFrame>> {
     let names = validated_monitor_names(monitors)?;
-    capture_frames(&names, collect_physical_frames)
+    capture_frames(&names, |frames| collect_physical_frames(frames, monitors))
 }
 
 /// Discover Wayland outputs now and request their frames when the closure is called.
 pub(crate) fn prepare_physical_capture()
 -> Result<impl FnOnce(&[MonitorInfo]) -> Result<Vec<CapturedFrame>>> {
-    let initialized = init_wayland()?;
+    let mut session = wl_shared::connect_wayland()?;
+    // Discovery may run concurrently with Hyprland metadata collection, which
+    // also needs Wayland on older releases. Defer setup on shared sockets.
+    let initialized = if session.is_inherited() {
+        None
+    } else {
+        Some(init_wayland(&mut session)?)
+    };
     Ok(move |monitors: &[MonitorInfo]| {
         let names = validated_monitor_names(monitors)?;
-        let (_, state) = &initialized;
+        let Some(initialized) = initialized else {
+            return capture_frames(&names, |frames| collect_physical_frames(frames, monitors));
+        };
+        let (_, CaptureResources(state)) = &initialized;
         if names.iter().any(|name| {
             !state
                 .outputs
@@ -481,9 +588,11 @@ pub(crate) fn prepare_physical_capture()
         }) {
             // IPC may have discovered a newly connected output after the
             // concurrent Wayland discovery finished.
-            return capture_frames(&names, collect_physical_frames);
+            return capture_frames(&names, |frames| collect_physical_frames(frames, monitors));
         }
-        capture_initialized_frames(initialized, &names, collect_physical_frames)
+        capture_initialized_frames(initialized, &names, |frames| {
+            collect_physical_frames(frames, monitors)
+        })
     })
 }
 
@@ -492,83 +601,97 @@ fn validated_monitor_names(monitors: &[MonitorInfo]) -> Result<Vec<&str>> {
     Ok(monitors.iter().map(|m| m.name.as_str()).collect())
 }
 
-fn collect_physical_frames(frames: &[FrameInfo]) -> Result<Vec<CapturedFrame>> {
+fn collect_physical_frames(
+    frames: &[FrameInfo],
+    monitors: &[MonitorInfo],
+) -> Result<Vec<CapturedFrame>> {
     frames
         .iter()
-        .map(|frame| {
+        .zip(monitors)
+        .map(|(frame, monitor)| {
+            let image = frame.buffer()?.scene_image(monitor)?;
             Ok(CapturedFrame {
-                width: frame.width,
-                height: frame.height,
-                pixels: frame_rgba(frame)?,
+                width: image.width(),
+                height: image.height(),
+                pixels: image.into_raw(),
             })
         })
         .collect()
 }
 
-/// Compose the full logical-space image directly from captured shared memory.
-///
-/// Used by non-freeze `all`/`crop` captures. Unlike freeze mode these commands
-/// only need the composite, so no physical-resolution copy is materialised.
-fn compose_from_frames(frames: &[FrameInfo], monitors: &[MonitorInfo]) -> Result<RgbaImage> {
+/// Compose the full logical-space image for non-freeze all/crop captures.
+/// Convert rows directly from shared memory when the axes already match.
+fn compose_from_buffers<'a>(
+    buffers: impl Iterator<Item = Result<ScreencopyBuffer<'a>>>,
+    monitors: &[MonitorInfo],
+) -> Result<RgbaImage> {
     let (min_x, min_y, total_w, total_h) = logical_bounds(monitors)?;
     let mut output = composite_buffer(total_w, total_h)?;
 
     // capture_frames returns one frame for each requested name, in request order.
-    for (mon, fi) in monitors.iter().zip(frames) {
-        if fi.width == 0 || fi.height == 0 {
+    for (mon, buffer) in monitors.iter().zip(buffers) {
+        let buffer = buffer?;
+        if buffer.width == 0 || buffer.height == 0 {
             return Err(AppError::Screencopy(format!(
                 "Monitor '{}' has an empty capture frame",
                 mon.name
             )));
         }
 
-        let mmap = fi
-            .mmap
-            .as_ref()
-            .ok_or_else(|| AppError::Screencopy("buffer missing".to_string()))?;
-        let format = fi
-            .format
-            .ok_or_else(|| AppError::Screencopy("format not set".to_string()))?;
-        let pixel_size = wl_shared::bytes_per_pixel(format);
+        let pixel_size = wl_shared::bytes_per_pixel(buffer.format);
         if pixel_size == 0 {
             return Err(AppError::Screencopy(format!(
                 "unsupported format for monitor '{}'",
-                fi.name
+                buffer.name
             )));
         }
 
+        let oriented = if matches!(mon.screencopy_transform, 1..=7) {
+            Some(buffer.scene_image(mon)?)
+        } else {
+            None
+        };
+        let (width, height) = oriented
+            .as_ref()
+            .map_or((buffer.width, buffer.height), RgbaImage::dimensions);
         let log_w = mon.rect.w as usize;
         let log_h = mon.rect.h as usize;
         let phys_xs: Vec<usize> = (0..log_w)
             .map(|lx| {
-                ((lx as u64 * fi.width as u64 / log_w as u64) as usize)
-                    .min(fi.width.saturating_sub(1) as usize)
+                ((lx as u64 * width as u64 / log_w as u64) as usize)
+                    .min(width.saturating_sub(1) as usize)
             })
             .collect();
 
         let mut row = Vec::new();
         for ly in 0..log_h {
-            let py = ((ly as u64 * fi.height as u64 / log_h as u64) as usize)
-                .min(fi.height.saturating_sub(1) as usize);
-            let row_offset = py * fi.stride as usize;
-            let row_bytes = fi.width as usize * pixel_size;
-            let src = mmap
-                .get(row_offset..row_offset + row_bytes)
-                .ok_or_else(|| {
-                    AppError::Screencopy(format!(
-                        "buffer too small for monitor '{}' row {py}",
-                        fi.name
-                    ))
-                })?;
-
-            wl_shared::rgba_row(src, fi.width, format, &mut row)?;
+            let py = ((ly as u64 * height as u64 / log_h as u64) as usize)
+                .min(height.saturating_sub(1) as usize);
+            let rgba_row = if let Some(image) = &oriented {
+                let start = py * width as usize * 4;
+                &image.as_raw()[start..start + width as usize * 4]
+            } else {
+                let row_offset = py * buffer.stride as usize;
+                let row_bytes = buffer.width as usize * pixel_size;
+                let src = buffer
+                    .pixels
+                    .get(row_offset..row_offset + row_bytes)
+                    .ok_or_else(|| {
+                        AppError::Screencopy(format!(
+                            "buffer too small for monitor '{}' row {py}",
+                            buffer.name
+                        ))
+                    })?;
+                wl_shared::rgba_row(src, buffer.width, buffer.format, &mut row)?;
+                &row
+            };
 
             let dst_row = ((mon.rect.y - min_y) as usize + ly) * total_w as usize * 4;
             let dst_col = (mon.rect.x - min_x) as usize;
             for (lx, &px) in phys_xs.iter().enumerate() {
                 let dst = dst_row + (dst_col + lx) * 4;
                 let src = px * 4;
-                output[dst..dst + 4].copy_from_slice(&row[src..src + 4]);
+                output[dst..dst + 4].copy_from_slice(&rgba_row[src..src + 4]);
             }
         }
     }
@@ -590,7 +713,9 @@ pub fn capture_all_monitors(monitors: &[MonitorInfo]) -> Result<RgbaImage> {
         ));
     }
 
-    capture_frames(&names, |frames| compose_from_frames(frames, monitors))
+    capture_frames(&names, |frames| {
+        compose_from_buffers(frames.iter().map(FrameInfo::buffer), monitors)
+    })
 }
 
 /// Compose an optional region of the logical-space image from physical frames.
@@ -715,6 +840,7 @@ mod tests {
 
     fn monitor(name: &str, x: i32, y: i32, w: i32, h: i32) -> MonitorInfo {
         MonitorInfo {
+            screencopy_transform: 0,
             rect: ScreenRect { x, y, w, h },
             name: name.to_string(),
             focused: false,
@@ -741,6 +867,119 @@ mod tests {
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    fn rgba_buffer<'a>(width: u32, height: u32, pixels: &'a [u8]) -> ScreencopyBuffer<'a> {
+        ScreencopyBuffer {
+            width,
+            height,
+            stride: width * 4,
+            format: WEnum::Value(wl_shm::Format::Abgr8888),
+            pixels,
+            name: "test",
+        }
+    }
+
+    #[test]
+    fn hyprland_crops_pick_the_next_output_at_the_scaled_boundary() {
+        use crate::platform::system::hyprland::parse_scene_monitors;
+
+        // Put the scaled output last so an erroneously oversized logical rect
+        // overwrites pixels belonging to the second output.
+        let monitors = parse_scene_monitors(serde_json::from_str(r#"[
+            {"name":"DP-2","x":1920,"y":0,"width":1920,"height":1080,"scale":1,"focused":false,"activeWorkspace":{"id":2}},
+            {"name":"DP-1","x":0,"y":0,"width":3840,"height":2160,"scale":2,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap(), Some((0, 56, 2)), &Default::default());
+        let left = solid(3840, 2160, RED);
+        let right = solid(1920, 1080, BLUE);
+        let full = compose_from_buffers(
+            [
+                rgba_buffer(1920, 1080, &right),
+                rgba_buffer(3840, 2160, &left),
+            ]
+            .into_iter()
+            .map(Ok),
+            &monitors,
+        )
+        .unwrap();
+        let frozen = compose_region(
+            &monitors,
+            &[frame(1920, 1080, &right), frame(3840, 2160, &left)],
+            Some(ScreenRect {
+                x: 1919,
+                y: 4,
+                w: 2,
+                h: 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(full.dimensions(), (3840, 1080));
+        assert_eq!(pixel(&full, 1919, 4), RED);
+        assert_eq!(pixel(&full, 1920, 4), BLUE);
+        assert_eq!(frozen, imageops::crop_imm(&full, 1919, 4, 2, 1).to_image());
+    }
+
+    #[test]
+    fn hyprland_fractional_portrait_matches_immediate_and_frozen_crops() {
+        use crate::platform::system::hyprland::parse_scene_monitors;
+
+        let native = RgbaImage::from_fn(6, 4, |x, y| Rgba([x as u8, y as u8, 0, 255]));
+        let already_oriented = imageops::rotate90(&native);
+        for (version, buffer) in [((0, 56, 2), &native), ((0, 57, 2), &already_oriented)] {
+            let monitors = parse_scene_monitors(serde_json::from_str(r#"[
+                {"name":"DP-1","x":-3,"y":5,"width":6,"height":4,"scale":1.5,"transform":1,"focused":true,"activeWorkspace":{"id":1}}
+            ]"#).unwrap(), Some(version), &Default::default());
+            assert_eq!(
+                monitors[0].rect,
+                ScreenRect {
+                    x: -3,
+                    y: 5,
+                    w: 3,
+                    h: 4
+                }
+            );
+            let shm = rgba_buffer(buffer.width(), buffer.height(), buffer.as_raw());
+            let scene = shm.scene_image(&monitors[0]).unwrap();
+            assert_eq!(scene.dimensions(), (4, 6));
+            let immediate = compose_from_buffers(std::iter::once(Ok(shm)), &monitors).unwrap();
+            let selected = compose_region(
+                &monitors,
+                &[frame(scene.width(), scene.height(), scene.as_raw())],
+                Some(ScreenRect {
+                    x: 1,
+                    y: 2,
+                    w: 2,
+                    h: 2,
+                }),
+            )
+            .unwrap();
+            assert_eq!(pixel(&immediate, 0, 0), [0, 3, 0, 255]);
+            assert_eq!(pixel(&selected, 0, 0), [3, 2, 0, 255]);
+            assert_eq!(pixel(&selected, 1, 1), [4, 1, 0, 255]);
+            assert_eq!(
+                selected,
+                imageops::crop_imm(&immediate, 1, 2, 2, 2).to_image()
+            );
+        }
+    }
+
+    #[test]
+    fn native_output_transforms_match_the_scene_axes() {
+        let raw = RgbaImage::from_fn(3, 2, |x, y| Rgba([b'A' + (y * 3 + x) as u8, 0, 0, 255]));
+        for (transform, expected) in [
+            (0, b"ABCDEF"),
+            (1, b"DAEBFC"),
+            (2, b"FEDCBA"),
+            (3, b"CFBEAD"),
+            (4, b"CBAFED"),
+            (5, b"ADBECF"),
+            (6, b"DEFABC"),
+            (7, b"FCEBDA"),
+        ] {
+            let scene = orient_image(raw.clone(), transform);
+            let actual: Vec<_> = scene.pixels().map(|p| p[0]).collect();
+            assert_eq!(actual.as_slice(), expected);
+        }
+    }
 
     #[test]
     fn compose_handles_negative_origins_and_hidpi() {

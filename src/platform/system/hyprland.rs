@@ -10,6 +10,7 @@ use crate::domain::error::{AppError, Result};
 use crate::domain::types::{
     BorderStyle, LayerSurface, MonitorInfo, ScreenRect, WindowInfo, WorkspaceId,
 };
+use crate::platform::capture::screencopy;
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -18,10 +19,18 @@ pub struct HyprMonitor {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    #[serde(default = "default_monitor_scale")]
+    pub scale: f32,
+    #[serde(default)]
+    pub transform: u8,
     pub name: String,
     pub focused: bool,
     pub active_workspace: WorkspaceId,
     pub special_workspace: Option<WorkspaceId>,
+}
+
+fn default_monitor_scale() -> f32 {
+    1.0
 }
 
 #[derive(Deserialize, Debug)]
@@ -320,6 +329,31 @@ pub fn get_monitors() -> Result<Vec<HyprMonitor>> {
     hyprland_ipc("monitors")
 }
 
+pub(crate) fn get_scene_monitors() -> Result<Vec<MonitorInfo>> {
+    Ok(parse_monitors(get_monitors()?))
+}
+
+#[derive(Deserialize)]
+struct HyprVersion {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+}
+
+impl HyprVersion {
+    fn release(&self) -> Option<(u32, u32, u32)> {
+        [&self.version, &self.tag].into_iter().find_map(|version| {
+            let mut parts = version.trim_start_matches('v').split(['.', '-', '+']);
+            Some((
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+                parts.next()?.parse::<u32>().ok()?,
+            ))
+        })
+    }
+}
+
 pub fn get_clients() -> Result<Vec<HyprClient>> {
     hyprland_ipc("clients")
 }
@@ -386,24 +420,69 @@ pub fn get_overlay_layers() -> Result<Vec<LayerSurface>> {
     Ok(parse_overlay_layers(monitors))
 }
 
+/// Resolve monitor geometry and screencopy orientation for the current Hyprland session.
 pub fn parse_monitors(monitors: Vec<HyprMonitor>) -> Vec<MonitorInfo> {
+    let version = hyprland_ipc::<HyprVersion>("version")
+        .ok()
+        .and_then(|v| v.release());
+    // Until 0.56.2, IPC rounded the reported scale to two decimal places.
+    // Even a reported integer can be rounded, so use the compositor's actual
+    // logical dimensions for every output on these releases.
+    let logical_sizes = if version.is_none_or(|v| v < (0, 56, 2)) {
+        screencopy::output_logical_sizes().unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+    parse_scene_monitors(monitors, version, &logical_sizes)
+}
+
+/// Parse a monitor snapshot using an explicit Hyprland release and known logical sizes.
+///
+/// Pass an empty size map to derive dimensions from the IPC mode, transform and scale.
+pub fn parse_scene_monitors(
+    monitors: Vec<HyprMonitor>,
+    version: Option<(u32, u32, u32)>,
+    logical_sizes: &HashMap<String, (i32, i32)>,
+) -> Vec<MonitorInfo> {
+    // Starting with Hyprland 0.57, screencopy returns output-oriented pixels.
+    let frames_are_oriented = version.is_some_and(|v| v >= (0, 57, 0));
     monitors
         .into_iter()
-        .map(|m| MonitorInfo {
-            rect: ScreenRect {
-                x: m.x,
-                y: m.y,
-                w: m.width,
-                h: m.height,
-            },
-            name: m.name,
-            focused: m.focused,
-            active_workspace: m.active_workspace,
-            // Hyprland uses an empty address (or legacy ID 0) for a closed special workspace.
-            special_workspace: m.special_workspace.filter(|workspace| match workspace {
-                WorkspaceId::Address { address } => !address.is_empty(),
-                WorkspaceId::Legacy { id } => *id != 0,
-            }),
+        .map(|m| {
+            let (width, height) = if m.transform % 2 == 1 {
+                (m.height, m.width)
+            } else {
+                (m.width, m.height)
+            };
+            // Hyprland rounds transformed mode dimensions divided by its scale.
+            let scale = if m.scale.is_finite() && m.scale > 0.0 {
+                f64::from(m.scale)
+            } else {
+                1.0
+            };
+            let (w, h) = logical_sizes.get(&m.name).copied().unwrap_or_else(|| {
+                (
+                    (f64::from(width) / scale).round() as i32,
+                    (f64::from(height) / scale).round() as i32,
+                )
+            });
+            MonitorInfo {
+                rect: ScreenRect {
+                    x: m.x,
+                    y: m.y,
+                    w,
+                    h,
+                },
+                screencopy_transform: if frames_are_oriented { 0 } else { m.transform },
+                name: m.name,
+                focused: m.focused,
+                active_workspace: m.active_workspace,
+                // Hyprland uses an empty address (or legacy ID 0) for a closed special workspace.
+                special_workspace: m.special_workspace.filter(|workspace| match workspace {
+                    WorkspaceId::Address { address } => !address.is_empty(),
+                    WorkspaceId::Legacy { id } => *id != 0,
+                }),
+            }
         })
         .collect()
 }
@@ -510,12 +589,116 @@ mod tests {
 
     #[test]
     fn test_monitor_parsing() {
-        let parsed = parse_monitors(vec![legacy_monitor()]);
+        let parsed = parse_scene_monitors(vec![legacy_monitor()], None, &HashMap::new());
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "DP-1");
         assert_eq!(parsed[0].rect.w, 1920);
         assert!(parsed[0].focused);
         assert_eq!(parsed[0].active_workspace, WorkspaceId::Legacy { id: 1 });
+    }
+
+    #[test]
+    fn monitor_geometry_uses_advertised_logical_size_for_rounded_ipc_scale() {
+        let monitors = || {
+            serde_json::from_str(r#"[
+            {"name":"DP-1","x":-1620,"y":40,"width":3840,"height":2160,"scale":1.33,"transform":1,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap()
+        };
+        let logical_sizes = HashMap::from([("DP-1".to_owned(), (1620, 2880))]);
+        assert_eq!(
+            parse_scene_monitors(monitors(), Some((0, 56, 1)), &logical_sizes)[0].rect,
+            ScreenRect {
+                x: -1620,
+                y: 40,
+                w: 1620,
+                h: 2880
+            },
+        );
+        assert_eq!(
+            parse_scene_monitors(monitors(), None, &HashMap::new())[0].rect,
+            ScreenRect {
+                x: -1620,
+                y: 40,
+                w: 1624,
+                h: 2887
+            },
+        );
+    }
+
+    #[test]
+    fn legacy_logical_size_overrides_a_scale_rounded_to_an_integer() {
+        let monitors = serde_json::from_str(r#"[
+            {"name":"DP-1","x":0,"y":0,"width":3840,"height":2160,"scale":2.00,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap();
+        let logical_sizes = HashMap::from([("DP-1".to_owned(), (1924, 1082))]);
+        let parsed = parse_scene_monitors(monitors, Some((0, 56, 1)), &logical_sizes);
+        assert_eq!(
+            parsed[0].rect,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                w: 1924,
+                h: 1082
+            }
+        );
+    }
+
+    #[test]
+    fn screencopy_orientation_uses_the_reported_release() {
+        let old: HyprVersion = serde_json::from_str(r#"{"tag":"v0.55.2"}"#).unwrap();
+        let new: HyprVersion =
+            serde_json::from_str(r#"{"version":"0.57.2","tag":"v0.56.2"}"#).unwrap();
+        assert_eq!(old.release(), Some((0, 55, 2)));
+        assert_eq!(new.release(), Some((0, 57, 2)));
+    }
+
+    #[test]
+    fn public_monitor_parser_uses_modern_screencopy_orientation() {
+        const CHILD: &str = "HYPRCROP_TEST_MODERN_MONITOR_PARSER";
+        if std::env::var_os(CHILD).is_some() {
+            let parsed = parse_monitors(get_monitors().unwrap());
+            assert_eq!(parsed[0].screencopy_transform, 0);
+            assert_eq!((parsed[0].rect.w, parsed[0].rect.h), (1280, 720));
+            return;
+        }
+
+        use std::os::unix::net::UnixListener;
+        use std::process::Command;
+
+        let runtime = tempfile::tempdir().unwrap();
+        let session = runtime.path().join("hypr/parser-test");
+        std::fs::create_dir_all(&session).unwrap();
+        let listener = UnixListener::bind(session.join(".socket.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for (request, response) in [
+                (
+                    "j/monitors",
+                    r#"[{"name":"DP-1","x":0,"y":0,"width":1920,"height":1080,"scale":1.5,"transform":2,"focused":true,"activeWorkspace":{"id":1}}]"#,
+                ),
+                ("j/version", r#"{"version":"0.57.2"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut actual = vec![0; request.len()];
+                stream.read_exact(&mut actual).unwrap();
+                assert_eq!(actual, request.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["public_monitor_parser_uses_modern_screencopy_orientation"])
+            .env(CHILD, "1")
+            .env("HYPRLAND_INSTANCE_SIGNATURE", "parser-test")
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        server.join().unwrap();
     }
 
     #[test]
@@ -544,7 +727,10 @@ mod tests {
         )
         .unwrap();
 
-        let windows = parse_windows(clients, &parse_monitors(monitors));
+        let windows = parse_windows(
+            clients,
+            &parse_scene_monitors(monitors, None, &HashMap::new()),
+        );
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].class, "steam");
     }
@@ -589,7 +775,10 @@ mod tests {
                 }))
                 .unwrap();
                 let clients = serde_json::from_value(json!(client_payload)).unwrap();
-                let windows = parse_windows(clients, &parse_monitors(vec![monitor]));
+                let windows = parse_windows(
+                    clients,
+                    &parse_scene_monitors(vec![monitor], None, &HashMap::new()),
+                );
                 let on_special: Vec<_> =
                     windows.iter().map(|w| w.special_workspace_layer).collect();
                 assert_eq!(on_special, expected);
@@ -650,7 +839,10 @@ mod tests {
         )
         .unwrap();
 
-        let windows = parse_windows(clients, &parse_monitors(monitors));
+        let windows = parse_windows(
+            clients,
+            &parse_scene_monitors(monitors, None, &HashMap::new()),
+        );
 
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].address, 1);
@@ -759,7 +951,10 @@ mod tests {
             },
         ];
 
-        let parsed = parse_windows(clients, &parse_monitors(vec![legacy_monitor()]));
+        let parsed = parse_windows(
+            clients,
+            &parse_scene_monitors(vec![legacy_monitor()], None, &HashMap::new()),
+        );
 
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].title, "Visible Window");
@@ -797,7 +992,10 @@ mod tests {
                 address: "not_a_hex".to_string(),
             },
         ];
-        let parsed = parse_windows(clients, &parse_monitors(vec![legacy_monitor()]));
+        let parsed = parse_windows(
+            clients,
+            &parse_scene_monitors(vec![legacy_monitor()], None, &HashMap::new()),
+        );
         // Valid address is parsed correctly.
         assert_eq!(parsed[0].address, 0xdeadbeef_u64);
         // Unparseable address falls back to 0; window is still included (not dropped).

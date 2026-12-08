@@ -8,7 +8,7 @@ use crate::domain::error::{AppError, Result};
 use crate::domain::geometry::{
     clamp_crop, logical_to_physical, monitor_origin, parse_slurp_geometry,
 };
-use crate::domain::types::WindowInfo;
+use crate::domain::types::{MonitorInfo, ScreenRect, WindowInfo};
 use crate::platform::capture::{screencopy, toplevel_export};
 use crate::platform::system::cmd::CMD_SLURP;
 use crate::platform::system::compositor::{self, CompositorBackend, CompositorKind};
@@ -127,6 +127,71 @@ fn find_addressed_window(
         .ok_or_else(|| AppError::WindowNotVisible(address.to_owned()))
 }
 
+fn window_crop_bounds(
+    mon_img: &screencopy::RgbaImage,
+    mon: &MonitorInfo,
+    window: ScreenRect,
+    compositor: CompositorKind,
+) -> Result<(u32, u32, u32, u32)> {
+    // Derive scale from actual frame dimensions (handles HiDPI without a separate field).
+    if mon.rect.w <= 0 || mon.rect.h <= 0 {
+        return Err(AppError::Other(format!(
+            "Monitor '{}' has invalid dimensions ({}x{}) in compositor IPC data",
+            mon.name, mon.rect.w, mon.rect.h
+        )));
+    }
+    let rel_x = (window.x - mon.rect.x).max(0) as u32;
+    let rel_y = (window.y - mon.rect.y).max(0) as u32;
+    let win_w = window.w.max(0) as u32;
+    let win_h = window.h.max(0) as u32;
+
+    let (phys_x, phys_y, phys_w, phys_h) = if compositor == CompositorKind::Hyprland {
+        let (x, w) = window_axis_pixels(rel_x, win_w, mon.rect.w as u32, mon_img.width());
+        let (y, h) = window_axis_pixels(rel_y, win_h, mon.rect.h as u32, mon_img.height());
+        (x, y, w, h)
+    } else {
+        let scale_x = f64::from(mon_img.width()) / f64::from(mon.rect.w);
+        let scale_y = f64::from(mon_img.height()) / f64::from(mon.rect.h);
+        let x = logical_to_physical(rel_x, scale_x);
+        let y = logical_to_physical(rel_y, scale_y);
+        let w = logical_to_physical(win_w, scale_x).min(mon_img.width().saturating_sub(x));
+        let h = logical_to_physical(win_h, scale_y).min(mon_img.height().saturating_sub(y));
+        (x, y, w, h)
+    };
+
+    if phys_w == 0 || phys_h == 0 {
+        return Err(AppError::Other(
+            "Window crop region is entirely outside the monitor image bounds".to_string(),
+        ));
+    }
+
+    Ok((phys_x, phys_y, phys_w, phys_h))
+}
+
+fn window_axis_pixels(
+    start: u32,
+    length: u32,
+    logical_size: u32,
+    physical_size: u32,
+) -> (u32, u32) {
+    let end = start.saturating_add(length).min(logical_size);
+    let start = start.min(logical_size);
+    let scale =
+        |point| (u64::from(point) * u64::from(physical_size) / u64::from(logical_size)) as u32;
+    let first = scale(start);
+    if start == end || physical_size == 0 {
+        return (first, 0);
+    }
+    // At sub-1 scale the exclusive edge can share the last logical pixel's
+    // sample, so advance past that sample to retain it in the crop.
+    let last = if physical_size < logical_size {
+        scale(end - 1) + 1
+    } else {
+        scale(end)
+    };
+    (first, last - first)
+}
+
 pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<PathBuf> {
     let backend = compositor::detect()?;
     let (target, monitors) = if let Some(address) = address {
@@ -174,8 +239,6 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
 
     let win_x = win_rect.x;
     let win_y = win_rect.y;
-    let win_w = win_rect.w.max(0) as u32;
-    let win_h = win_rect.h.max(0) as u32;
 
     // Identify the monitor that contains the window's top-left corner.
     // Windows spanning multiple monitors are captured from the monitor containing their top-left corner only.
@@ -189,33 +252,10 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
         })
         .ok_or_else(|| AppError::Other("Could not find monitor for window".to_string()))?;
 
-    let mon_img = screencopy::capture_monitor(&mon.name)?;
+    let mon_img = screencopy::capture_monitor_for_scene(mon)?;
 
-    // Derive scale from actual frame dimensions (handles HiDPI without a separate field).
-    if mon.rect.w <= 0 || mon.rect.h <= 0 {
-        return Err(AppError::Other(format!(
-            "Monitor '{}' has invalid dimensions ({}x{}) in compositor IPC data",
-            mon.name, mon.rect.w, mon.rect.h
-        )));
-    }
-    let scale_x = f64::from(mon_img.width()) / f64::from(mon.rect.w);
-    let scale_y = f64::from(mon_img.height()) / f64::from(mon.rect.h);
-
-    // Window position relative to monitor top-left, clamped to non-negative.
-    let rel_x = (win_x - mon.rect.x).max(0) as u32;
-    let rel_y = (win_y - mon.rect.y).max(0) as u32;
-
-    // Convert logical → physical pixels, then clamp to frame bounds.
-    let phys_x = logical_to_physical(rel_x, scale_x);
-    let phys_y = logical_to_physical(rel_y, scale_y);
-    let phys_w = logical_to_physical(win_w, scale_x).min(mon_img.width().saturating_sub(phys_x));
-    let phys_h = logical_to_physical(win_h, scale_y).min(mon_img.height().saturating_sub(phys_y));
-
-    if phys_w == 0 || phys_h == 0 {
-        return Err(AppError::Other(
-            "Window crop region is entirely outside the monitor image bounds".to_string(),
-        ));
-    }
+    let (phys_x, phys_y, phys_w, phys_h) =
+        window_crop_bounds(&mon_img, mon, win_rect, backend.kind())?;
 
     let cropped = ::image::imageops::crop_imm(&mon_img, phys_x, phys_y, phys_w, phys_h).to_image();
     save_png(&cropped, &cfg.output_path())
@@ -229,7 +269,7 @@ pub fn capture_monitor(cfg: &Config) -> Result<PathBuf> {
         .find(|m| m.focused)
         .ok_or(AppError::NoFocusedMonitor)?;
 
-    let img = screencopy::capture_monitor(&focused.name)?;
+    let img = screencopy::capture_monitor_for_scene(&focused)?;
     let path = cfg.output_path();
     save_png(&img, &path)
 }
@@ -245,7 +285,7 @@ pub fn capture_all(cfg: &Config) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::types::{MonitorInfo, ScreenRect, WorkspaceId};
+    use crate::domain::types::WorkspaceId;
     use crate::platform::system::hyprland::HyprClient;
 
     fn visible_hyprland_windows() -> Vec<WindowInfo> {
@@ -272,6 +312,7 @@ mod tests {
             },
         ];
         let monitors = [MonitorInfo {
+            screencopy_transform: 0,
             rect: ScreenRect {
                 x: 0,
                 y: 0,
@@ -284,6 +325,54 @@ mod tests {
             special_workspace: None,
         }];
         compositor::WindowSnapshot::Hyprland(clients).visible_windows(&monitors)
+    }
+
+    #[test]
+    fn hyprland_window_crop_maps_both_fractional_edges() {
+        use crate::platform::system::hyprland::parse_scene_monitors;
+
+        let monitors = parse_scene_monitors(serde_json::from_str(r#"[
+            {"name":"DP-1","x":-4,"y":8,"width":6,"height":6,"scale":1.5,"focused":true,"activeWorkspace":{"id":1}}
+        ]"#).unwrap(), Some((0, 57, 2)), &Default::default());
+        let image =
+            screencopy::RgbaImage::from_fn(6, 6, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let window = ScreenRect {
+            x: -3,
+            y: 9,
+            w: 1,
+            h: 1,
+        };
+        let (x, y, w, h) =
+            window_crop_bounds(&image, &monitors[0], window, CompositorKind::Hyprland).unwrap();
+        let crop = ::image::imageops::crop_imm(&image, x, y, w, h).to_image();
+        assert_eq!(crop.dimensions(), (2, 2));
+        assert_eq!(crop.get_pixel(0, 0).0, [1, 1, 0, 255]);
+        assert_eq!(crop.get_pixel(1, 1).0, [2, 2, 0, 255]);
+
+        let frozen = screencopy::compose_region(
+            &monitors,
+            &[screencopy::FrameRef {
+                width: 6,
+                height: 6,
+                pixels: image.as_raw(),
+            }],
+            Some(ScreenRect {
+                x: 1,
+                y: 1,
+                w: 1,
+                h: 1,
+            }),
+        )
+        .unwrap();
+        assert_eq!(frozen.get_pixel(0, 0), crop.get_pixel(0, 0));
+    }
+
+    #[test]
+    fn hyprland_sub_one_window_crop_includes_every_selected_sample() {
+        assert_eq!(window_axis_pixels(0, 1, 10, 8), (0, 1));
+        assert_eq!(window_axis_pixels(2, 4, 10, 8), (1, 4));
+        assert_eq!(window_axis_pixels(9, 2, 10, 8), (7, 1));
+        assert_eq!(window_axis_pixels(5, 0, 10, 8), (4, 0));
     }
 
     #[test]
