@@ -407,7 +407,12 @@ pub fn rgba_row(
     Ok(())
 }
 
-/// Convert a whole wl_shm buffer to tightly-packed RGBA, honouring stride padding.
+/// Map a top-down row index to its position in the shared-memory buffer.
+pub(super) fn shm_row_index(y: usize, height: usize, y_invert: bool) -> usize {
+    if y_invert { height - 1 - y } else { y }
+}
+
+/// Convert a whole wl_shm buffer to tightly-packed, top-down RGBA.
 ///
 /// Returns `width * height * 4` bytes. This is the fast path used by freeze mode
 /// to produce the overlay's physical-resolution image in one row-wise pass.
@@ -417,6 +422,7 @@ pub fn rgba_pixels(
     height: u32,
     stride: u32,
     format: WEnum<wl_shm::Format>,
+    y_invert: bool,
 ) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(AppError::Wayland(format!(
@@ -460,7 +466,7 @@ pub fn rgba_pixels(
         .map_err(|e| AppError::Wayland(format!("could not allocate RGBA buffer: {e}")))?;
     let mut row = Vec::new();
     for y in 0..height as usize {
-        let start = y * stride;
+        let start = shm_row_index(y, height as usize, y_invert) * stride;
         rgba_row(&data[start..start + row_bytes], width, format, &mut row)?;
         out.extend_from_slice(&row);
     }
@@ -709,8 +715,8 @@ mod tests {
     #[test]
     fn converts_padded_rows_for_24_bit_formats() {
         let data = [0, 0, 255, 0xaa, 255, 0, 0, 0xbb];
-        let rgb = rgba_pixels(&data, 1, 2, 4, WEnum::Value(wl_shm::Format::Rgb888)).unwrap();
-        let bgr = rgba_pixels(&data, 1, 2, 4, WEnum::Value(wl_shm::Format::Bgr888)).unwrap();
+        let rgb = rgba_pixels(&data, 1, 2, 4, WEnum::Value(wl_shm::Format::Rgb888), false).unwrap();
+        let bgr = rgba_pixels(&data, 1, 2, 4, WEnum::Value(wl_shm::Format::Bgr888), false).unwrap();
         assert_eq!(rgb, [255, 0, 0, 255, 0, 0, 255, 255]);
         assert_eq!(bgr, [0, 0, 255, 255, 255, 0, 0, 255]);
     }
@@ -746,7 +752,7 @@ mod tests {
             rgba_row(bytes, 1, format, &mut out).unwrap();
             assert_eq!(out, expected.0.to_vec(), "row conversion for {format:?}");
 
-            let pixels = rgba_pixels(bytes, 1, 1, 4, format).unwrap();
+            let pixels = rgba_pixels(bytes, 1, 1, 4, format, false).unwrap();
             assert_eq!(
                 pixels,
                 expected.0.to_vec(),
@@ -762,7 +768,15 @@ mod tests {
             0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0xff, 0xff, 0xff, 0xff, 0x09, 0x0a,
             0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0xff, 0xff, 0xff, 0xff,
         ];
-        let pixels = rgba_pixels(&data, 2, 2, 12, WEnum::Value(wl_shm::Format::Xbgr8888)).unwrap();
+        let pixels = rgba_pixels(
+            &data,
+            2,
+            2,
+            12,
+            WEnum::Value(wl_shm::Format::Xbgr8888),
+            false,
+        )
+        .unwrap();
         assert_eq!(
             pixels,
             vec![1, 2, 3, 255, 5, 6, 7, 255, 9, 10, 11, 255, 13, 14, 15, 255,]
@@ -773,7 +787,7 @@ mod tests {
     fn rgba_conversion_rejects_invalid_buffers() {
         let format = WEnum::Value(wl_shm::Format::Xrgb8888);
         assert!(rgba_row(&[0, 0, 0], 1, format, &mut Vec::new()).is_err());
-        assert!(rgba_pixels(&[0; 8], 2, 2, 4, format).is_err());
-        assert!(rgba_pixels(&[0; 8], 1, 1, 3, format).is_err());
+        assert!(rgba_pixels(&[0; 8], 2, 2, 4, format, false).is_err());
+        assert!(rgba_pixels(&[0; 8], 1, 1, 3, format, false).is_err());
     }
 }

@@ -35,6 +35,7 @@ pub struct FrameInfo {
     pub height: u32,
     pub stride: u32,
     pub format: Option<WEnum<wl_shm::Format>>,
+    pub y_invert: bool,
     pub ready: bool,
     pub failed: bool,
     /// Populated when `failed` is true; carries diagnostic context.
@@ -293,6 +294,10 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for CaptureSt
                     }
                 }
             }
+            zwlr_screencopy_frame_v1::Event::Flags { flags } => {
+                state.frames[fi_idx].y_invert =
+                    u32::from(flags) & zwlr_screencopy_frame_v1::Flags::YInvert.bits() != 0;
+            }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
                 state.frames[fi_idx].ready = true;
             }
@@ -338,6 +343,7 @@ struct ScreencopyBuffer<'a> {
     height: u32,
     stride: u32,
     format: WEnum<wl_shm::Format>,
+    y_invert: bool,
     pixels: &'a [u8],
     name: &'a str,
 }
@@ -355,6 +361,7 @@ impl FrameInfo {
             height: self.height,
             stride: self.stride,
             format,
+            y_invert: self.y_invert,
             pixels,
             name: &self.name,
         })
@@ -369,6 +376,7 @@ impl ScreencopyBuffer<'_> {
             self.height,
             self.stride,
             self.format,
+            self.y_invert,
         )
         .map_err(|e| AppError::Screencopy(format!("monitor '{}': {e}", self.name)))?;
         RgbaImage::from_raw(self.width, self.height, pixels).ok_or_else(|| {
@@ -438,6 +446,7 @@ where
                     height: 0,
                     stride: 0,
                     format: None,
+                    y_invert: false,
                     ready: false,
                     failed: false,
                     error_msg: None,
@@ -671,7 +680,8 @@ fn compose_from_buffers<'a>(
                 let start = py * width as usize * 4;
                 &image.as_raw()[start..start + width as usize * 4]
             } else {
-                let row_offset = py * buffer.stride as usize;
+                let buffer_y = wl_shared::shm_row_index(py, height as usize, buffer.y_invert);
+                let row_offset = buffer_y * buffer.stride as usize;
                 let row_bytes = buffer.width as usize * pixel_size;
                 let src = buffer
                     .pixels
@@ -874,8 +884,44 @@ mod tests {
             height,
             stride: width * 4,
             format: WEnum::Value(wl_shm::Format::Abgr8888),
+            y_invert: false,
             pixels,
             name: "test",
+        }
+    }
+
+    #[test]
+    fn screencopy_orientation_matches_monitor_composite_and_freeze_preview() {
+        let monitors = [monitor("DP-1", 0, 0, 1, 2)];
+        let padded_pixels = [RED, [1, 2, 3, 4], BLUE, [5, 6, 7, 8]].concat();
+        for (y_invert, top, bottom) in [(false, RED, BLUE), (true, BLUE, RED)] {
+            let buffer = ScreencopyBuffer {
+                stride: 8,
+                y_invert,
+                ..rgba_buffer(1, 2, &padded_pixels)
+            };
+            let direct = buffer.image().unwrap();
+            assert_eq!(pixel(&direct, 0, 0), top);
+            assert_eq!(pixel(&direct, 0, 1), bottom);
+
+            let preview = buffer.scene_image(&monitors[0]).unwrap();
+            assert_eq!(preview, direct);
+            let all = compose_from_buffers(std::iter::once(Ok(buffer)), &monitors).unwrap();
+            assert_eq!(all, direct);
+
+            let top_row = compose_region(
+                &monitors,
+                &[frame(preview.width(), preview.height(), preview.as_raw())],
+                Some(ScreenRect {
+                    x: 0,
+                    y: 0,
+                    w: 1,
+                    h: 1,
+                }),
+            )
+            .unwrap();
+            assert_eq!(top_row, imageops::crop_imm(&all, 0, 0, 1, 1).to_image());
+            assert_eq!(pixel(&top_row, 0, 0), top);
         }
     }
 
@@ -924,7 +970,14 @@ mod tests {
 
         let native = RgbaImage::from_fn(6, 4, |x, y| Rgba([x as u8, y as u8, 0, 255]));
         let already_oriented = imageops::rotate90(&native);
-        for (version, buffer) in [((0, 56, 2), &native), ((0, 57, 2), &already_oriented)] {
+        let inverted_native = imageops::flip_vertical(&native);
+        let inverted_oriented = imageops::flip_vertical(&already_oriented);
+        for (version, buffer, y_invert) in [
+            ((0, 56, 2), &native, false),
+            ((0, 56, 2), &inverted_native, true),
+            ((0, 57, 2), &already_oriented, false),
+            ((0, 57, 2), &inverted_oriented, true),
+        ] {
             let monitors = parse_scene_monitors(serde_json::from_str(r#"[
                 {"name":"DP-1","x":-3,"y":5,"width":6,"height":4,"scale":1.5,"transform":1,"focused":true,"activeWorkspace":{"id":1}}
             ]"#).unwrap(), Some(version), &Default::default());
@@ -937,7 +990,10 @@ mod tests {
                     h: 4
                 }
             );
-            let shm = rgba_buffer(buffer.width(), buffer.height(), buffer.as_raw());
+            let shm = ScreencopyBuffer {
+                y_invert,
+                ..rgba_buffer(buffer.width(), buffer.height(), buffer.as_raw())
+            };
             let scene = shm.scene_image(&monitors[0]).unwrap();
             assert_eq!(scene.dimensions(), (4, 6));
             let immediate = compose_from_buffers(std::iter::once(Ok(shm)), &monitors).unwrap();
