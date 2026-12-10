@@ -177,7 +177,16 @@ impl Config {
                 "filename_pattern cannot be empty".to_string(),
             ));
         }
-        Ok(())
+
+        chrono::Local::now()
+            .format(&self.filename_pattern)
+            .write_to(&mut String::new())
+            .map_err(|_| {
+                AppError::Config(format!(
+                    "filename_pattern contains an invalid strftime directive: {:?}",
+                    self.filename_pattern
+                ))
+            })
     }
 
     pub fn output_filename(&self) -> String {
@@ -333,6 +342,34 @@ mod tests {
     fn test_validation_rejects_whitespace_only_pattern() {
         let cfg: Config = toml::from_str("filename_pattern = '   '").unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_invalid_filename_directives() {
+        for pattern in ["%Q", "capture-%", "%#z"] {
+            let file = write_toml(&format!("filename_pattern = {pattern:?}"));
+            let error = Config::load_from(file.path()).unwrap_err();
+            assert!(matches!(error, AppError::Config(_)));
+            let message = error.to_string();
+            assert!(message.contains("filename_pattern"));
+            assert!(message.contains(pattern));
+        }
+    }
+
+    #[test]
+    fn test_load_accepts_valid_filename_directives() {
+        let file = write_toml("filename_pattern = 'capture-%Y%m%d'");
+        let cfg = Config::load_from(file.path()).expect("load date pattern");
+        let filename = cfg.output_filename();
+        let date = filename
+            .strip_prefix("capture-")
+            .and_then(|suffix| suffix.strip_suffix(".png"))
+            .expect("date in generated filename");
+        assert!(chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_ok());
+
+        let file = write_toml("filename_pattern = 'capture-%%'");
+        let cfg = Config::load_from(file.path()).expect("load literal percent pattern");
+        assert_eq!(cfg.output_filename(), "capture-%.png");
     }
 
     #[test]
