@@ -22,6 +22,27 @@ pub struct ScreenRect {
 }
 
 impl ScreenRect {
+    pub(crate) fn intersection(self, other: Self) -> Option<Self> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right =
+            (i64::from(self.x) + i64::from(self.w)).min(i64::from(other.x) + i64::from(other.w));
+        let bottom =
+            (i64::from(self.y) + i64::from(self.h)).min(i64::from(other.y) + i64::from(other.h));
+        let w = right - i64::from(x);
+        let h = bottom - i64::from(y);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+
+        Some(Self {
+            x,
+            y,
+            w: w as i32,
+            h: h as i32,
+        })
+    }
+
     /// Expand the rect outward by `border_size` on every side (in logical pixels).
     pub fn expand(self, border_size: u32) -> Self {
         let b = border_size as i32;

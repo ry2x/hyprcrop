@@ -118,10 +118,12 @@ hyprcrop window 123456
 ```
 
 By default, both compositors capture windows via Wayland screencopy, so
-overlapping windows may appear in the saved image. `hyprcrop window` crops from
-the monitor containing the window's top-left corner: windows spanning multiple
-monitors are clipped to that monitor ([#53](https://github.com/ry2x/hyprcrop/issues/53)),
-and captures fail if that corner is off-screen ([#47](https://github.com/ry2x/hyprcrop/issues/47)).
+overlapping windows may appear in the saved image. `hyprcrop window` captures
+the visible part of a window on one monitor at that monitor's native resolution
+([#53](https://github.com/ry2x/hyprcrop/issues/53)). It uses the monitor containing
+the window's top-left corner when visible, or the monitor with the largest
+visible part when that corner is off-screen. A completely off-screen window
+produces an error.
 
 On Hyprland, set `window_use_toplevel_export = true` to capture the window
 surface directly in both `window` and `freeze` modes, falling back to screencopy
