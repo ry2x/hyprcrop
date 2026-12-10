@@ -1,4 +1,5 @@
 use std::{
+    cmp::Reverse,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -145,19 +146,22 @@ fn window_crop_bounds(
     let win_w = window.w.max(0) as u32;
     let win_h = window.h.max(0) as u32;
 
-    let (phys_x, phys_y, phys_w, phys_h) = if compositor == CompositorKind::Hyprland {
-        let (x, w) = window_axis_pixels(rel_x, win_w, mon.rect.w as u32, mon_img.width());
-        let (y, h) = window_axis_pixels(rel_y, win_h, mon.rect.h as u32, mon_img.height());
-        (x, y, w, h)
-    } else {
-        let scale_x = f64::from(mon_img.width()) / f64::from(mon.rect.w);
-        let scale_y = f64::from(mon_img.height()) / f64::from(mon.rect.h);
-        let x = logical_to_physical(rel_x, scale_x);
-        let y = logical_to_physical(rel_y, scale_y);
-        let w = logical_to_physical(win_w, scale_x).min(mon_img.width().saturating_sub(x));
-        let h = logical_to_physical(win_h, scale_y).min(mon_img.height().saturating_sub(y));
-        (x, y, w, h)
+    let axis_pixels = |start: u32, length: u32, logical_size, physical_size| {
+        // Retain the last sampled pixel at the monitor edge or below unit scale.
+        if compositor == CompositorKind::Hyprland
+            || physical_size < logical_size
+            || start.saturating_add(length) >= logical_size
+        {
+            return window_axis_pixels(start, length, logical_size, physical_size);
+        }
+
+        let scale = f64::from(physical_size) / f64::from(logical_size);
+        let first = logical_to_physical(start, scale);
+        let length = logical_to_physical(length, scale).min(physical_size.saturating_sub(first));
+        (first, length)
     };
+    let (phys_x, phys_w) = axis_pixels(rel_x, win_w, mon.rect.w as u32, mon_img.width());
+    let (phys_y, phys_h) = axis_pixels(rel_y, win_h, mon.rect.h as u32, mon_img.height());
 
     if phys_w == 0 || phys_h == 0 {
         return Err(AppError::Other(
@@ -190,6 +194,31 @@ fn window_axis_pixels(
         scale(end)
     };
     (first, last - first)
+}
+
+fn window_capture_region(
+    monitors: &[MonitorInfo],
+    window: ScreenRect,
+    border_size: u32,
+) -> Result<(&MonitorInfo, ScreenRect)> {
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            window
+                .intersection(monitor.rect)
+                .map(|region| (monitor, region))
+        })
+        .min_by_key(|(_, region)| {
+            // Keep the monitor at the window origin when it is visible. Use the
+            // largest visible area when the window origin falls outside every output.
+            ((region.x, region.y) != (window.x, window.y))
+                .then(|| Reverse(i64::from(region.w) * i64::from(region.h)))
+        })
+        .and_then(|(monitor, _)| {
+            let region = window.expand(border_size).intersection(monitor.rect)?;
+            Some((monitor, region))
+        })
+        .ok_or_else(|| AppError::Other("Window is entirely outside all monitor bounds".to_owned()))
 }
 
 pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<PathBuf> {
@@ -235,27 +264,11 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
         0
     };
 
-    let win_rect = target.rect.expand(border_size);
-
-    let win_x = win_rect.x;
-    let win_y = win_rect.y;
-
-    // Identify the monitor that contains the window's top-left corner.
-    // Windows spanning multiple monitors are captured from the monitor containing their top-left corner only.
-    let mon = monitors
-        .iter()
-        .find(|m| {
-            win_x >= m.rect.x
-                && win_y >= m.rect.y
-                && win_x < m.rect.x + m.rect.w
-                && win_y < m.rect.y + m.rect.h
-        })
-        .ok_or_else(|| AppError::Other("Could not find monitor for window".to_string()))?;
-
+    let (mon, region) = window_capture_region(&monitors, target.rect, border_size)?;
     let mon_img = screencopy::capture_monitor_for_scene(mon)?;
 
     let (phys_x, phys_y, phys_w, phys_h) =
-        window_crop_bounds(&mon_img, mon, win_rect, backend.kind())?;
+        window_crop_bounds(&mon_img, mon, region, backend.kind())?;
 
     let cropped = ::image::imageops::crop_imm(&mon_img, phys_x, phys_y, phys_w, phys_h).to_image();
     save_png(&cropped, &cfg.output_path())
@@ -287,6 +300,22 @@ mod tests {
     use super::*;
     use crate::domain::types::WorkspaceId;
     use crate::platform::system::hyprland::HyprClient;
+
+    fn monitor_at(x: i32) -> MonitorInfo {
+        MonitorInfo {
+            rect: ScreenRect {
+                x,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            },
+            screencopy_transform: 0,
+            name: format!("monitor-{x}"),
+            focused: true,
+            active_workspace: WorkspaceId::Legacy { id: 1 },
+            special_workspace: None,
+        }
+    }
 
     fn visible_hyprland_windows() -> Vec<WindowInfo> {
         let client = |address: &str, workspace: i64, focus_history_id: i64| HyprClient {
@@ -373,6 +402,135 @@ mod tests {
         assert_eq!(window_axis_pixels(2, 4, 10, 8), (1, 4));
         assert_eq!(window_axis_pixels(9, 2, 10, 8), (7, 1));
         assert_eq!(window_axis_pixels(5, 0, 10, 8), (4, 0));
+    }
+
+    #[test]
+    fn window_capture_clips_an_offscreen_corner_at_native_resolution() {
+        let monitors = [monitor_at(0)];
+        let window = ScreenRect {
+            x: -50,
+            y: 100,
+            w: 300,
+            h: 200,
+        };
+        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        assert_eq!(monitor, &monitors[0]);
+        assert_eq!(
+            region,
+            ScreenRect {
+                x: 0,
+                w: 250,
+                ..window
+            }
+        );
+
+        let frame = screencopy::RgbaImage::new(3840, 2160);
+        for compositor in [CompositorKind::Hyprland, CompositorKind::Mango] {
+            let crop = window_crop_bounds(&frame, monitor, region, compositor).unwrap();
+            assert_eq!(crop, (0, 200, 500, 400));
+        }
+    }
+
+    #[test]
+    fn window_capture_clips_borders_to_the_output_with_the_window() {
+        let monitors = [monitor_at(-1920), monitor_at(0)];
+        let window = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 200,
+        };
+        let expected = ScreenRect {
+            w: 304,
+            h: 204,
+            ..window
+        };
+
+        for outputs in [&monitors[1..], &monitors[..]] {
+            let (monitor, region) = window_capture_region(outputs, window, 4).unwrap();
+            assert_eq!(monitor, &monitors[1]);
+            assert_eq!(region, expected);
+        }
+    }
+
+    #[test]
+    fn window_capture_rejects_a_fully_offscreen_window() {
+        let monitors = [monitor_at(0)];
+        let window = ScreenRect {
+            x: -300,
+            y: 100,
+            w: 300,
+            h: 200,
+        };
+        let error = window_capture_region(&monitors, window, 4).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Window is entirely outside all monitor bounds")
+        );
+    }
+
+    #[test]
+    fn window_capture_uses_one_output_when_the_window_spans_two() {
+        let monitors = [monitor_at(0), monitor_at(1920)];
+        let window = ScreenRect {
+            x: 1800,
+            y: 0,
+            w: 400,
+            h: 200,
+        };
+        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        assert_eq!(monitor, &monitors[0]);
+        assert_eq!(region, ScreenRect { w: 120, ..window });
+
+        let (monitor, region) =
+            window_capture_region(&monitors, ScreenRect { y: -50, ..window }, 0).unwrap();
+        assert_eq!(monitor, &monitors[1]);
+        assert_eq!(
+            region,
+            ScreenRect {
+                x: 1920,
+                y: 0,
+                w: 280,
+                h: 150
+            }
+        );
+    }
+
+    #[test]
+    fn mango_window_crop_reaches_the_physical_edge_at_fractional_scale() {
+        let mut monitor = monitor_at(0);
+        monitor.rect.w = 4;
+        monitor.rect.h = 4;
+        let monitors = [monitor];
+        let window = ScreenRect {
+            x: 1,
+            y: 1,
+            w: 4,
+            h: 4,
+        };
+        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        let frame = screencopy::RgbaImage::new(6, 6);
+        let crop = window_crop_bounds(&frame, monitor, region, CompositorKind::Mango).unwrap();
+        assert_eq!(crop, (1, 1, 5, 5));
+    }
+
+    #[test]
+    fn mango_window_crop_preserves_a_visible_strip_below_unit_scale() {
+        let mut monitor = monitor_at(0);
+        monitor.rect.w = 10;
+        monitor.rect.h = 10;
+        let monitors = [monitor];
+        let window = ScreenRect {
+            x: -3,
+            y: 2,
+            w: 4,
+            h: 4,
+        };
+        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        let frame = screencopy::RgbaImage::new(8, 8);
+        let crop = window_crop_bounds(&frame, monitor, region, CompositorKind::Mango).unwrap();
+        assert_eq!(crop, (0, 1, 1, 4));
     }
 
     #[test]
