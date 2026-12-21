@@ -14,8 +14,18 @@ pub enum AppError {
     #[error("Command not found or failed to spawn: {0}: {1}")]
     CommandNotFound(String, #[source] std::io::Error),
 
-    #[error("Command {0} failed with exit status: {1}")]
+    #[error("Command {0} failed with {1}")]
     CommandFailed(String, std::process::ExitStatus),
+
+    #[error(
+        "Screenshot saved to {}, but failed to copy to clipboard: {source}",
+        path.display()
+    )]
+    ClipboardCopy {
+        path: PathBuf,
+        #[source]
+        source: Box<AppError>,
+    },
 
     #[error("Hyprland IPC error ({0}): {1}")]
     HyprlandIpc(String, #[source] std::io::Error),
@@ -94,6 +104,7 @@ impl AppError {
     pub fn exit_code(&self) -> i32 {
         match self {
             AppError::CommandNotFound(_, _) => 127,
+            AppError::ClipboardCopy { source, .. } => source.exit_code(),
             AppError::UserCancelled => 130,
             AppError::Config(_) | AppError::TomlParse(_) => 2,
             AppError::FreezeLockBusy => 3,
@@ -138,5 +149,33 @@ mod tests {
         // Generic IO -> 1
         let err = AppError::Io(io::Error::other("io error"));
         assert_eq!(err.exit_code(), 1);
+    }
+
+    #[test]
+    fn test_clipboard_copy_error_preserves_exit_code_and_reports_saved_path() {
+        let path = PathBuf::from("/tmp/screenshot.png");
+
+        let missing = AppError::ClipboardCopy {
+            path: path.clone(),
+            source: Box::new(AppError::CommandNotFound(
+                "wl-copy".to_string(),
+                io::Error::new(io::ErrorKind::NotFound, "not found"),
+            )),
+        };
+        assert_eq!(missing.exit_code(), 127);
+        let msg = missing.to_string();
+        assert!(msg.contains("/tmp/screenshot.png"));
+        assert!(msg.contains("Screenshot saved"));
+        assert!(msg.contains("failed to copy to clipboard"));
+        assert!(msg.contains("wl-copy"));
+
+        let fs_err = AppError::ClipboardCopy {
+            path,
+            source: Box::new(AppError::FileSystem(
+                PathBuf::from("/tmp/screenshot.png"),
+                io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            )),
+        };
+        assert_eq!(fs_err.exit_code(), 1);
     }
 }

@@ -82,6 +82,11 @@ Each capture saves a PNG (appending a numbered suffix such as `-1.png` if the
 filename already exists), copies the image to the clipboard, prints the saved
 path to stdout, and sends a desktop notification by default.
 
+If the PNG was saved but the clipboard copy failed, the path is still printed
+to stdout. HyprCrop reports the clipboard failure on stderr and in the desktop
+notification. It exits with status `127` if it cannot start `wl-copy`, or `1`
+for other clipboard errors. When both steps succeed, HyprCrop exits with `0`.
+
 ### Freeze mode
 
 Run `hyprcrop freeze` and pick an option from the toolbar:
