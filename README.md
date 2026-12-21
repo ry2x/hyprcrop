@@ -120,7 +120,8 @@ hyprcrop window 123456
 By default, both compositors capture windows via Wayland screencopy, so
 overlapping windows may appear in the saved image. Both `hyprcrop window` and
 `hyprcrop window [ADDRESS]` capture the visible portion of the window at native
-resolution when it lies on one monitor. For windows spanning multiple monitors,
+resolution when one monitor covers the entire visible region, including on
+mirrored displays. For windows spanning multiple monitors,
 HyprCrop combines the visible portions at one image pixel per logical desktop
 pixel, matching freeze mode. This keeps the window aligned across different
 display scales and downsamples HiDPI areas. Gaps between monitors are transparent.

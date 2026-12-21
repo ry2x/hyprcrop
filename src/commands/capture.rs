@@ -211,6 +211,15 @@ fn window_capture_region(
         .expand(border_size)
         .intersection(bounds)
         .ok_or_else(offscreen)?;
+    // Mirrored or overlapping outputs may show the same crop. Keep native
+    // resolution if a single frame already contains the entire visible region.
+    if let Some(index) = monitors
+        .iter()
+        .position(|monitor| region.intersection(monitor.rect) == Some(region))
+    {
+        monitors.swap(0, index);
+        monitors.truncate(1);
+    }
     Ok((monitors, region))
 }
 
@@ -483,6 +492,29 @@ mod tests {
                 .to_string()
                 .contains("Window is entirely outside all monitor bounds")
         );
+    }
+
+    #[test]
+    fn window_capture_keeps_one_native_frame_when_outputs_overlap() {
+        let window = ScreenRect {
+            x: 1800,
+            y: 10,
+            w: 300,
+            h: 200,
+        };
+        let primary = monitor_at(960);
+        let mirror = MonitorInfo {
+            name: "mirror".into(),
+            ..primary.clone()
+        };
+        for monitors in [
+            vec![primary.clone(), mirror],
+            vec![monitor_at(0), primary.clone()],
+        ] {
+            let (outputs, region) = window_capture_region(monitors, window, 0).unwrap();
+            assert_eq!(outputs, std::slice::from_ref(&primary));
+            assert_eq!(region, window);
+        }
     }
 
     #[test]
