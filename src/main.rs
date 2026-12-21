@@ -198,9 +198,13 @@ mod tests {
 
         for (helper_status, expected) in [(None, 127), (Some(42), 1), (Some(0), 0)] {
             if let Some(status) = helper_status {
-                fs::write(&helper, format!(
-                    "#!/bin/sh\n[ \"$*\" = '--type image/png' ] || exit 2\n/bin/cat > copied-{status}.png\nexit {status}\n"
-                )).unwrap();
+                let script = format!(
+                    "#!/bin/sh\n\
+                     [ \"$*\" = '--type image/png' ] || exit 2\n\
+                     PATH=\"$TEST_PATH\" cat > copied-{status}.png || exit 3\n\
+                     exit {status}\n"
+                );
+                fs::write(&helper, script).unwrap();
                 fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
             }
             let output = Command::new(std::env::current_exe().unwrap())
@@ -211,6 +215,7 @@ mod tests {
                     "--quiet",
                 ])
                 .current_dir(dir.path())
+                .env("TEST_PATH", std::env::var_os("PATH").unwrap())
                 .env("PATH", dir.path())
                 .env(CHILD, &png)
                 .output()

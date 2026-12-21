@@ -30,7 +30,11 @@ fn saved_message(
         if !config.success_body.contains("{path}") && !config.success_summary.contains("{path}") {
             body = format!("{path}\n{body}");
         }
-        body = format!("{}\n{error}", body.trim_end());
+        body = if body.trim().is_empty() {
+            error.to_owned()
+        } else {
+            format!("{}\n{error}", body.trim_end())
+        };
     }
     (summary, body)
 }
@@ -153,5 +157,14 @@ mod tests {
         let (summary, body) = saved_message(path, Some("wl-copy missing"), &custom);
         assert_eq!(summary, "Captured (clipboard copy failed)");
         assert_eq!(body, "/tmp/test.png\nDone\nwl-copy missing");
+
+        let summary_only = Notifications {
+            success_summary: "Saved {path}".to_string(),
+            success_body: String::new(),
+            ..custom
+        };
+        let (summary, body) = saved_message(path, Some("wl-copy failed"), &summary_only);
+        assert_eq!(summary, "Saved /tmp/test.png (clipboard copy failed)");
+        assert_eq!(body, "wl-copy failed");
     }
 }
