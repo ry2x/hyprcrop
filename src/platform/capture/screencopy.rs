@@ -510,8 +510,8 @@ pub(crate) fn capture_monitor_for_scene(monitor: &MonitorInfo) -> Result<RgbaIma
     })
 }
 
-/// Logical bounding box of all monitors: `(min_x, min_y, width, height)`.
-fn logical_bounds(monitors: &[MonitorInfo]) -> Result<(i32, i32, u32, u32)> {
+/// Logical bounding box of all monitors in global coordinates.
+pub(crate) fn logical_bounds(monitors: &[MonitorInfo]) -> Result<ScreenRect> {
     if monitors.is_empty() {
         return Err(AppError::Wayland(
             "No monitors provided to capture".to_string(),
@@ -540,7 +540,12 @@ fn logical_bounds(monitors: &[MonitorInfo]) -> Result<(i32, i32, u32, u32)> {
         || AppError::Wayland("Monitor layout exceeds the logical coordinate range".into());
     let width = max_x.checked_sub(min_x).ok_or_else(overflow)?;
     let height = max_y.checked_sub(min_y).ok_or_else(overflow)?;
-    Ok((min_x, min_y, width as u32, height as u32))
+    Ok(ScreenRect {
+        x: min_x,
+        y: min_y,
+        w: width,
+        h: height,
+    })
 }
 
 fn rgba_len(width: u32, height: u32) -> Result<usize> {
@@ -634,7 +639,8 @@ fn compose_from_buffers<'a>(
     buffers: impl Iterator<Item = Result<ScreencopyBuffer<'a>>>,
     monitors: &[MonitorInfo],
 ) -> Result<RgbaImage> {
-    let (min_x, min_y, total_w, total_h) = logical_bounds(monitors)?;
+    let bounds = logical_bounds(monitors)?;
+    let (total_w, total_h) = (bounds.w as u32, bounds.h as u32);
     let mut output = composite_buffer(total_w, total_h)?;
 
     // capture_frames returns one frame for each requested name, in request order.
@@ -696,8 +702,8 @@ fn compose_from_buffers<'a>(
                 &row
             };
 
-            let dst_row = ((mon.rect.y - min_y) as usize + ly) * total_w as usize * 4;
-            let dst_col = (mon.rect.x - min_x) as usize;
+            let dst_row = ((mon.rect.y - bounds.y) as usize + ly) * total_w as usize * 4;
+            let dst_col = (mon.rect.x - bounds.x) as usize;
             for (lx, &px) in phys_xs.iter().enumerate() {
                 let dst = dst_row + (dst_col + lx) * 4;
                 let src = px * 4;
@@ -748,7 +754,8 @@ pub fn compose_region(
         )));
     }
 
-    let (min_x, min_y, total_w, total_h) = logical_bounds(monitors)?;
+    let bounds = logical_bounds(monitors)?;
+    let (total_w, total_h) = (bounds.w as u32, bounds.h as u32);
 
     let (x, y, width, height) = match region {
         None => (0, 0, total_w, total_h),
@@ -767,8 +774,8 @@ pub fn compose_region(
         ));
     }
 
-    let region_x = min_x + x as i32;
-    let region_y = min_y + y as i32;
+    let region_x = bounds.x + x as i32;
+    let region_y = bounds.y + y as i32;
     let region_right = region_x + width as i32;
     let region_bottom = region_y + height as i32;
     let mut output = composite_buffer(width, height)?;

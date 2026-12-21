@@ -1,5 +1,4 @@
 use std::{
-    cmp::Reverse,
     path::PathBuf,
     process::{Command, Stdio},
 };
@@ -197,28 +196,51 @@ fn window_axis_pixels(
 }
 
 fn window_capture_region(
-    monitors: &[MonitorInfo],
+    mut monitors: Vec<MonitorInfo>,
     window: ScreenRect,
     border_size: u32,
-) -> Result<(&MonitorInfo, ScreenRect)> {
-    monitors
+) -> Result<(Vec<MonitorInfo>, ScreenRect)> {
+    // A border alone must not pull in another output or make an offscreen window visible.
+    monitors.retain(|monitor| window.intersection(monitor.rect).is_some());
+    let offscreen = || AppError::Other("Window is entirely outside all monitor bounds".to_owned());
+    if monitors.is_empty() {
+        return Err(offscreen());
+    }
+    let bounds = screencopy::logical_bounds(&monitors)?;
+    let region = window
+        .expand(border_size)
+        .intersection(bounds)
+        .ok_or_else(offscreen)?;
+    // Mirrored or overlapping outputs may show the same crop. Keep native
+    // resolution if a single frame already contains the entire visible region.
+    if let Some(index) = monitors
         .iter()
-        .filter_map(|monitor| {
-            window
-                .intersection(monitor.rect)
-                .map(|region| (monitor, region))
+        .position(|monitor| region.intersection(monitor.rect) == Some(region))
+    {
+        monitors.swap(0, index);
+        monitors.truncate(1);
+    }
+    Ok((monitors, region))
+}
+
+fn compose_window_span(
+    monitors: &[MonitorInfo],
+    frames: &[screencopy::CapturedFrame],
+    mut region: ScreenRect,
+) -> Result<screencopy::RgbaImage> {
+    // compose_region expects coordinates relative to the captured outputs only.
+    let (x, y) = monitor_origin(monitors);
+    region.x -= x;
+    region.y -= y;
+    let frames: Vec<_> = frames
+        .iter()
+        .map(|frame| screencopy::FrameRef {
+            width: frame.width,
+            height: frame.height,
+            pixels: &frame.pixels,
         })
-        .min_by_key(|(_, region)| {
-            // Keep the monitor at the window origin when it is visible. Use the
-            // largest visible area when the window origin falls outside every output.
-            ((region.x, region.y) != (window.x, window.y))
-                .then(|| Reverse(i64::from(region.w) * i64::from(region.h)))
-        })
-        .and_then(|(monitor, _)| {
-            let region = window.expand(border_size).intersection(monitor.rect)?;
-            Some((monitor, region))
-        })
-        .ok_or_else(|| AppError::Other("Window is entirely outside all monitor bounds".to_owned()))
+        .collect();
+    screencopy::compose_region(monitors, &frames, Some(region))
 }
 
 pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<PathBuf> {
@@ -264,13 +286,15 @@ pub fn capture_window_selection(cfg: &Config, address: Option<&str>) -> Result<P
         0
     };
 
-    let (mon, region) = window_capture_region(&monitors, target.rect, border_size)?;
-    let mon_img = screencopy::capture_monitor_for_scene(mon)?;
-
-    let (phys_x, phys_y, phys_w, phys_h) =
-        window_crop_bounds(&mon_img, mon, region, backend.kind())?;
-
-    let cropped = ::image::imageops::crop_imm(&mon_img, phys_x, phys_y, phys_w, phys_h).to_image();
+    let (outputs, region) = window_capture_region(monitors, target.rect, border_size)?;
+    let cropped = if let [mon] = outputs.as_slice() {
+        let image = screencopy::capture_monitor_for_scene(mon)?;
+        let (x, y, w, h) = window_crop_bounds(&image, mon, region, backend.kind())?;
+        image::imageops::crop_imm(&image, x, y, w, h).to_image()
+    } else {
+        let frames = screencopy::capture_all_monitors_physical(&outputs)?;
+        compose_window_span(&outputs, &frames, region)?
+    };
     save_png(&cropped, &cfg.output_path())
 }
 
@@ -413,8 +437,8 @@ mod tests {
             w: 300,
             h: 200,
         };
-        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
-        assert_eq!(monitor, &monitors[0]);
+        let (outputs, region) = window_capture_region(monitors.to_vec(), window, 0).unwrap();
+        assert_eq!(outputs, monitors);
         assert_eq!(
             region,
             ScreenRect {
@@ -426,7 +450,7 @@ mod tests {
 
         let frame = screencopy::RgbaImage::new(3840, 2160);
         for compositor in [CompositorKind::Hyprland, CompositorKind::Mango] {
-            let crop = window_crop_bounds(&frame, monitor, region, compositor).unwrap();
+            let crop = window_crop_bounds(&frame, &outputs[0], region, compositor).unwrap();
             assert_eq!(crop, (0, 200, 500, 400));
         }
     }
@@ -447,8 +471,8 @@ mod tests {
         };
 
         for outputs in [&monitors[1..], &monitors[..]] {
-            let (monitor, region) = window_capture_region(outputs, window, 4).unwrap();
-            assert_eq!(monitor, &monitors[1]);
+            let (selected, region) = window_capture_region(outputs.to_vec(), window, 4).unwrap();
+            assert_eq!(selected, &monitors[1..]);
             assert_eq!(region, expected);
         }
     }
@@ -462,7 +486,7 @@ mod tests {
             w: 300,
             h: 200,
         };
-        let error = window_capture_region(&monitors, window, 4).unwrap_err();
+        let error = window_capture_region(monitors.into(), window, 4).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -471,30 +495,101 @@ mod tests {
     }
 
     #[test]
-    fn window_capture_uses_one_output_when_the_window_spans_two() {
+    fn window_capture_keeps_one_native_frame_when_outputs_overlap() {
+        let window = ScreenRect {
+            x: 1800,
+            y: 10,
+            w: 300,
+            h: 200,
+        };
+        let primary = monitor_at(960);
+        let mirror = MonitorInfo {
+            name: "mirror".into(),
+            ..primary.clone()
+        };
+        for monitors in [
+            vec![primary.clone(), mirror],
+            vec![monitor_at(0), primary.clone()],
+        ] {
+            let (outputs, region) = window_capture_region(monitors, window, 0).unwrap();
+            assert_eq!(outputs, std::slice::from_ref(&primary));
+            assert_eq!(region, window);
+        }
+    }
+
+    #[test]
+    fn window_capture_includes_both_sides_of_an_adjacent_output_boundary() {
         let monitors = [monitor_at(0), monitor_at(1920)];
         let window = ScreenRect {
             x: 1800,
             y: 0,
-            w: 400,
+            w: 300,
             h: 200,
         };
-        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
-        assert_eq!(monitor, &monitors[0]);
-        assert_eq!(region, ScreenRect { w: 120, ..window });
-
-        let (monitor, region) =
-            window_capture_region(&monitors, ScreenRect { y: -50, ..window }, 0).unwrap();
-        assert_eq!(monitor, &monitors[1]);
+        let (outputs, region) = window_capture_region(monitors.to_vec(), window, 0).unwrap();
+        assert_eq!(outputs, monitors);
+        assert_eq!(region, window);
         assert_eq!(
-            region,
-            ScreenRect {
-                x: 1920,
-                y: 0,
-                w: 280,
-                h: 150
-            }
+            region.intersection(outputs[0].rect),
+            Some(ScreenRect { w: 120, ..window })
         );
+        assert_eq!(
+            region.intersection(outputs[1].rect),
+            Some(ScreenRect {
+                x: 1920,
+                w: 180,
+                ..window
+            })
+        );
+
+        let (outputs, region) =
+            window_capture_region(monitors.to_vec(), ScreenRect { y: -50, ..window }, 0).unwrap();
+        assert_eq!(outputs, monitors);
+        assert_eq!(region, ScreenRect { h: 150, ..window });
+    }
+
+    #[test]
+    fn window_span_samples_mixed_dpi_frames_relative_to_selected_outputs() {
+        let mut left = monitor_at(-4);
+        left.rect = ScreenRect {
+            x: -4,
+            y: -1,
+            w: 4,
+            h: 3,
+        };
+        let mut right = monitor_at(0);
+        right.rect = ScreenRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 3,
+        };
+        let window = ScreenRect {
+            x: -2,
+            y: -1,
+            w: 4,
+            h: 4,
+        };
+        let monitors = vec![monitor_at(-1924), left, right];
+        let (outputs, region) = window_capture_region(monitors, window, 0).unwrap();
+        assert_eq!(outputs.len(), 2);
+        let frames = [(4, 3), (8, 6)].map(|(width, height)| screencopy::CapturedFrame {
+            width,
+            height,
+            pixels: screencopy::RgbaImage::from_fn(width, height, |x, y| {
+                image::Rgba([width as u8, x as u8, y as u8, 255])
+            })
+            .into_raw(),
+        });
+        let result = compose_window_span(&outputs, &frames, region).unwrap();
+        assert_eq!(result.dimensions(), (4, 4));
+        assert_eq!(result.get_pixel(0, 0).0, [4, 2, 0, 255]);
+        assert_eq!(result.get_pixel(1, 2).0, [4, 3, 2, 255]);
+        assert_eq!(result.get_pixel(2, 1).0, [8, 0, 0, 255]);
+        assert_eq!(result.get_pixel(3, 3).0, [8, 2, 4, 255]);
+        // The staggered outputs leave opposite corners uncovered.
+        assert_eq!(result.get_pixel(3, 0).0, [0; 4]);
+        assert_eq!(result.get_pixel(0, 3).0, [0; 4]);
     }
 
     #[test]
@@ -509,9 +604,9 @@ mod tests {
             w: 4,
             h: 4,
         };
-        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        let (outputs, region) = window_capture_region(monitors.into(), window, 0).unwrap();
         let frame = screencopy::RgbaImage::new(6, 6);
-        let crop = window_crop_bounds(&frame, monitor, region, CompositorKind::Mango).unwrap();
+        let crop = window_crop_bounds(&frame, &outputs[0], region, CompositorKind::Mango).unwrap();
         assert_eq!(crop, (1, 1, 5, 5));
     }
 
@@ -527,9 +622,9 @@ mod tests {
             w: 4,
             h: 4,
         };
-        let (monitor, region) = window_capture_region(&monitors, window, 0).unwrap();
+        let (outputs, region) = window_capture_region(monitors.into(), window, 0).unwrap();
         let frame = screencopy::RgbaImage::new(8, 8);
-        let crop = window_crop_bounds(&frame, monitor, region, CompositorKind::Mango).unwrap();
+        let crop = window_crop_bounds(&frame, &outputs[0], region, CompositorKind::Mango).unwrap();
         assert_eq!(crop, (0, 1, 1, 4));
     }
 
